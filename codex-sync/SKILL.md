@@ -1,11 +1,11 @@
 ---
 name: codex-sync
-description: 单独发送 $codex-sync，立即暂停当前工作并快速保存交接，或在另一台电脑接回最新进度。从 hebaikai/codex_work 安装代码，向 hebaikai/codex_work_test 和钉钉个人云盘保存进度。讨论或修改技能本身无需交接。
+description: 单独发送 $codex-sync，立即暂停当前工作并快速保存交接，或在另一台电脑接回最新进度。从 hebaikai/codex_work 安装代码，向 hebaikai/Mr.-Xie 和钉钉个人云盘保存进度。讨论或修改技能本身无需交接。
 ---
 
 # 跨电脑快速交接
 
-代码仓库固定为 git@github.com:hebaikai/codex_work.git。对话及任务状态仓库固定为 git@github.com:hebaikai/codex_work_test.git。文件保存到钉盘。两仓库不能混用，不向代码仓库写任务快照。
+代码仓库固定为 git@github.com:hebaikai/codex_work.git。对话及任务状态仓库固定为 git@github.com:hebaikai/Mr.-Xie.git。文件保存到钉盘。两仓库不能混用，不向代码仓库写任务快照。
 
 用户在工作聊天调用技能，表示现在要停下换电脑。立刻暂停业务执行，把尚未完成的要求写进交接。**不要先完成待办、扩写报告、制作新格式、调试排版、截图验收、重新查询业务来源或运行项目测试。** 若在工具运行期间收到技能调用，在当前动作结束后停止追加业务操作。对恢复端才继续业务工作。
 

@@ -1,6 +1,6 @@
 # 跨电脑任务交接
 
-代码仓库是 git@github.com:hebaikai/codex_work.git。对话和任务状态保存到 git@github.com:hebaikai/codex_work_test.git。任务文件加密后保存到钉盘。脚本拒绝向代码仓库写任务状态。
+代码仓库是 git@github.com:hebaikai/codex_work.git。对话和任务状态保存到 git@github.com:hebaikai/Mr.-Xie.git。任务文件加密后保存到钉盘。脚本拒绝向代码仓库写任务状态。
 
 ## 安装和首次配置
 

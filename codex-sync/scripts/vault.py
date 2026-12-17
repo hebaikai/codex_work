@@ -9,6 +9,8 @@ import re
 import secrets
 import subprocess
 import tempfile
+import urllib.request
+import urllib.error
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -17,9 +19,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 CODE_REMOTE = "git@github.com:hebaikai/codex_work.git"
-REMOTE = "git@github.com:hebaikai/codex_work_test.git"
+REMOTE = "git@github.com:hebaikai/Mr.-Xie.git"
 PREFIX = "refs/heads/codex/sync/v1/"
-HOME = Path(os.environ.get("CODEX_SYNC_HOME", Path.home() / ".codex-handoff")).resolve()
+HOME = Path(os.environ.get("CODEX_SYNC_HOME", Path.home() / ".codex-handoff" / "repos" / hashlib.sha256(REMOTE.encode()).hexdigest()[:16])).resolve()
 
 
 class Problem(Exception):
@@ -220,12 +222,28 @@ class Repository:
         # The data key is intentionally readable by everyone with repository access.
         # It unlocks only this repository's task data, never SSH or DingTalk credentials.
         require('config' in self.refs, '请先初始化任务数据仓库')
+        self.check_privacy()
         self.read('config')
         if 'access' in self.refs:
             self.load_key()
             return
         self.publish('access', {'mode': 'repository-readers-v1',
                                'config_head': self.refs['config'], 'data_key': code(self.key)})
+
+    def check_privacy(self):
+        if not self.remote.startswith('git@github.com:'):
+            return
+        name = self.remote.split(':', 1)[1].removesuffix('.git')
+        request = urllib.request.Request('https://api.github.com/repos/' + name,
+                                        headers={'User-Agent': 'codex-sync-privacy-check'})
+        try:
+            with urllib.request.urlopen(request, timeout=10):
+                raise Problem('任务数据仓库可公开读取，尚未启用同步。请先将仓库设为私有。')
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                raise Problem('无法核实数据仓库的私有状态，尚未上传解密信息') from None
+        except urllib.error.URLError:
+            raise Problem('无法连接仓库隐私检查接口，尚未上传解密信息') from None
 
     def follows(self, name, previous):
         """Check actual task history, including claims which do not increment version."""

@@ -1,6 +1,6 @@
 # 配置和命令
 
-代码仓库为 git@github.com:hebaikai/codex_work.git，数据仓库为 git@github.com:hebaikai/codex_work_test.git。安装检查代码仓库 main，setup/save/restore 仅访问数据仓库。首次数据仓库可以没有任何任务分支。调用名 codex-sync 与 codex-sync-test 共用 ~/.codex-handoff，不使用旧测试密钥目录。
+代码仓库为 git@github.com:hebaikai/codex_work.git，数据仓库为 git@github.com:hebaikai/Mr.-Xie.git。安装检查代码仓库 main，setup/save/restore 仅访问数据仓库。首次数据仓库可以没有任何任务分支。调用名 codex-sync 与 codex-sync-test 共用 ~/.codex-handoff/repos/对应仓库目录，不使用旧测试密钥目录。
 
 需要 Python 3.10+、cryptography 41+、Git SSH 和已登录的 dws。脚本从 PATH、DWS_BIN 或 Windows 上 WorkBuddy 的 CLI 安装位置查找 dws。应使用同一钉钉组织账号，当前账号不唯一时先在 CLI 里明确选择。下文均以 `python -B <技能目录>/scripts/sync.py` 开头，路径有空格要加引号。
 
@@ -28,11 +28,11 @@
 
 上传的授权理由应与本次保存一致。可用的写法如下，但只在当前对话中确有相应用户授权时使用，不把下面的示例当作授权本身。
 
-> 按本对话中用户对本任务的授权，将相关聊天、要求、进度和来源加密写入 git@github.com:hebaikai/codex_work_test.git，供另一台电脑接续。本次没有附件，不执行钉盘写入。
+> 按本对话中用户对本任务的授权，将相关聊天、要求、进度和来源加密写入 git@github.com:hebaikai/Mr.-Xie.git，供另一台电脑接续。本次没有附件，不执行钉盘写入。
 
 如果自动审批明确因缺少资料上传授权拒绝，可向用户展示下面的确认文本，替换真实任务名称。仅询问拒绝原因指出的缺口，保留已经获得的授权范围。
 
-> 是否允许将本次【任务名称】的相关聊天正文、用户要求、进度、待办和资料来源，加密保存到 git@github.com:hebaikai/codex_work_test.git，用于跨电脑续接，并在你撤销前用于本任务的后续增量交接？本次没有附件，不上传钉盘。
+> 是否允许将本次【任务名称】的相关聊天正文、用户要求、进度、待办和资料来源，加密保存到 git@github.com:hebaikai/Mr.-Xie.git，用于跨电脑续接，并在你撤销前用于本任务的后续增量交接？本次没有附件，不上传钉盘。
 
 只有本机独有文件确实需要上传时，改为列出这些文件及当前账号的个人钉盘目的地。不要把仅有来源引用的任务描述成上传群附件。目的地变更、资料范围扩大或用户撤销时重新核对。不得承诺一次授权能强制后续审批放行。换机后若当前对话无法核实原授权，先说明缺少什么证据，按宿主规则处理。没有审批缺口时不增加固定的二次确认步骤。
 

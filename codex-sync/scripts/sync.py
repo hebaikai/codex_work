@@ -69,6 +69,7 @@ def doctor():
 def setup(repo, args):
     exists = (vault.HOME / "master").exists()
     if args.first:
+        repo.check_privacy()
         require(not repo.refs, "已有远端记录，请运行 setup 读取，不要重新初始化")
         config = Drive().configure()
         if not exists:
