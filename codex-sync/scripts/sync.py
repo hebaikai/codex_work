@@ -95,6 +95,44 @@ def active(record, head):
     return None
 
 
+def auto(repo, args):
+    """Decide without taking a lease or writing any task data."""
+    if args.task:
+        names = [branch(args.task)]
+    else:
+        names = [name for name in repo.refs if re.fullmatch(r"tasks/[0-9a-f]{16}", name)]
+    records = {name: repo.read(name) for name in names}
+    if not args.task:
+        linked = [name for name, r in records.items() if thread() and thread() in r["threads"]]
+        if args.local_progress and not linked:
+            return {"action": "save_new" if thread() else "identify"}
+        names = [name for name in (linked or names) if records[name]["status"] != "done"]
+        if not names:
+            return {"action": "finished" if linked else "empty"}
+    if len(names) > 1:
+        choices = [summary(records[name], repo.refs[name]) for name in names]
+        return {"action": "choose", "tasks": sorted(choices, key=lambda r: r["saved"], reverse=True)}
+
+    name = names[0]
+    record = records[name]
+    head = repo.refs[name]
+    info = summary(record, head)
+    if record["status"] == "done":
+        return dict(info, action="finished")
+    if record["status"] == "working":
+        work = active(record, head)
+        if (work and thread() and record.get("claimed_thread") == thread()
+                and (Path(work) / "handoff.json").is_file()):
+            return dict(info, action="save_work", work=work)
+        return dict(info, action="busy")
+    require(record["status"] == "ready", "未知的任务状态，请更新技能")
+    same_save = (thread() and record.get("saved_thread") == thread()
+                 and record.get("saved_by") == machine())
+    if args.local_progress:
+        return dict(info, action="update" if same_save else "conflict")
+    return dict(info, action="already_saved" if same_save else "resume")
+
+
 def save(repo, args, config):
     if args.work:
         args.work = args.work.resolve()
@@ -128,6 +166,8 @@ def save(repo, args, config):
     require(brief == read_brief(brief_path), "上传过程中交接记录已改变")
     record = {"task": task, "version": old.get("version", 0) + 1, "brief": brief,
               "saved": utc(), "files": files, "project": project, "threads": related(old),
+              "saved_by": machine(), "saved_thread": thread(),
+              "claimed_thread": thread() if args.keep else None,
               "sessions": sessions, "owner": machine() if args.keep else None,
               "status": "working" if args.keep else ("done" if args.done else "ready")}
     result = summary(record, repo.publish(name, record))
@@ -141,6 +181,8 @@ def save(repo, args, config):
 
 def restore(repo, args, config):
     name = branch(args.task)
+    if args.expect_head:
+        require(repo.refs.get(name) == args.expect_head, "云端进度已变化，请重新运行 auto")
     record = repo.read(name, args.revision)
     head = repo.refs[name]
     preview = args.preview or args.revision
@@ -169,7 +211,8 @@ def restore(repo, args, config):
     write_json(work / "conversation.json", record["sessions"])
     write_json(work / "sources.json", {"project": record["project"], "files": record["files"]})
     if not preview:
-        record.update(owner=machine(), status="working", claimed=utc(), threads=related(record))
+        record.update(owner=machine(), status="working", claimed=utc(), threads=related(record),
+                      claimed_thread=thread())
         head = repo.publish(name, record)
     result = summary(record, args.revision or head)
     result.update(work=str(work), preview=bool(preview))
@@ -182,9 +225,13 @@ def restore(repo, args, config):
 def execute(repo, args):
     if args.cmd == "setup":
         return setup(repo, args)
+    if args.cmd == "auto" and not (vault.HOME / "master").exists():
+        return {"action": "pair" if "config" in repo.refs else "setup_first"}
     repo.key = vault.local("master")
     config = repo.read("config")
     require(config["schema"] == 1, "请更新技能")
+    if args.cmd == "auto":
+        return auto(repo, args)
     if args.cmd == "pair":
         return {"sealed_key": vault.wrap(repo.key, args.receiver)}
     if args.cmd == "save":
@@ -204,7 +251,10 @@ def execute(repo, args):
 
 def parse(argv=None):
     cli = argparse.ArgumentParser(description="跨电脑保存和接续 Codex 任务")
-    commands = cli.add_subparsers(dest="cmd", required=True)
+    commands = cli.add_subparsers(dest="cmd")
+    choose = commands.add_parser("auto", help="根据当前聊天和云端状态判断下一步")
+    choose.add_argument("--local-progress", action="store_true")
+    choose.add_argument("--task")
     init = commands.add_parser("setup").add_mutually_exclusive_group()
     init.add_argument("--first", action="store_true")
     init.add_argument("--accept")
@@ -224,12 +274,14 @@ def parse(argv=None):
     resume = commands.add_parser("restore")
     resume.add_argument("task")
     resume.add_argument("--into", required=True, type=Path)
+    resume.add_argument("--expect-head")
     mode = resume.add_mutually_exclusive_group()
     mode.add_argument("--take-over", metavar="HEAD")
     mode.add_argument("--preview", action="store_true")
     mode.add_argument("--reopen", action="store_true")
     mode.add_argument("--revision", metavar="HEAD")
-    return cli.parse_args(argv)
+    args = cli.parse_args(argv)
+    return args if args.cmd else cli.parse_args(["auto"])
 
 
 def main():

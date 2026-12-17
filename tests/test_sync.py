@@ -73,10 +73,10 @@ class SyncTests(unittest.TestCase):
     def pair(self):
         self.run_cmd("A", "setup", "--first")
         pub = self.run_cmd("B", "setup")["pair_request"]
-        token = self.run_cmd("A", "pair", pub)["sealed_key"]
+        token = self.run_cmd("A", "pair", "--", pub)["sealed_key"]
         with self.assertRaises(Problem):
-            self.run_cmd("C", "setup", "--accept", token)
-        self.run_cmd("B", "setup", "--accept", token)
+            self.run_cmd("C", "setup", "--accept=" + token)
+        self.run_cmd("B", "setup", "--accept=" + token)
 
     def test_roundtrip(self):
         self.pair()
@@ -132,6 +132,50 @@ class SyncTests(unittest.TestCase):
         prev = self.run_cmd("A", "restore", task, "--into", self.root, "--revision", initial["head"])
         self.assertEqual((Path(prev["work"]) / "files/report").read_bytes(), report.read_bytes())
         self.assertEqual(self.run_cmd("B", "status", task)["head"], final["head"])
+
+    def test_auto_handoff(self):
+        self.assertEqual(self.run_cmd("A")["action"], "setup_first")
+        self.pair()
+        self.assertEqual(self.run_cmd("C")["action"], "pair")
+        self.assertEqual(self.run_cmd("B")["action"], "empty")
+        self.assertEqual(self.run_cmd("A", "auto", "--local-progress")["action"], "save_new")
+        initial = self.run_cmd("A", "save", "--brief", self.brief)
+        task = initial["task"]
+        self.assertEqual(self.run_cmd("A")["action"], "already_saved")
+        self.assertEqual(self.run_cmd("A", "auto", "--local-progress")["action"], "update")
+        plan = self.run_cmd("B")
+        self.assertEqual((plan["action"], plan["task"]), ("resume", task))
+        b = self.run_cmd("B", "restore", task, "--expect-head", plan["head"], "--into", self.root)
+        self.assertEqual(self.run_cmd("A")["action"], "busy")
+        self.assertEqual(self.run_cmd("B")["action"], "save_work")
+        with patch.object(sync, "thread", return_value="different-chat"):
+            self.assertEqual(self.run_cmd("B")["action"], "busy")
+        self.run_cmd("B", "save", "--work", b["work"], "--keep")
+        self.assertEqual(self.run_cmd("B")["action"], "save_work")
+        back = self.run_cmd("B", "save", "--work", b["work"])
+        self.assertEqual(self.run_cmd("B")["action"], "already_saved")
+        self.assertEqual(self.run_cmd("A", "auto", "--local-progress")["action"], "conflict")
+        with self.assertRaisesRegex(Problem, "云端进度已变化"):
+            self.run_cmd("A", "restore", task, "--expect-head", initial["head"], "--into", self.root)
+        plan = self.run_cmd("A")
+        self.assertEqual((plan["action"], plan["head"]), ("resume", back["head"]))
+        a = self.run_cmd("A", "restore", task, "--expect-head", plan["head"], "--into", self.root)
+        self.run_cmd("A", "save", "--work", a["work"], "--done")
+        self.assertEqual(self.run_cmd("B")["action"], "finished")
+
+    def test_auto_selection(self):
+        self.pair()
+        job = self.run_cmd("A", "save", "--brief", self.brief)
+        self.assertEqual(self.run_cmd("B", "auto", "--local-progress")["action"], "save_new")
+        other = self.run_cmd("A", "save", "--brief", self.brief)
+        self.run_cmd("A", "save", "--brief", self.brief, "--done")
+        options = self.run_cmd("B")
+        self.assertEqual(options["action"], "choose")
+        self.assertEqual({x["head"] for x in options["tasks"]}, {job["head"], other["head"]})
+        self.assertEqual(self.run_cmd("B", "auto", "--task", job["task"])["action"], "resume")
+        b = self.run_cmd("B", "restore", job["task"], "--into", self.root)
+        self.assertEqual(self.run_cmd("B")["work"], b["work"])
+        self.assertEqual(self.run_cmd("A", "status", other["task"])["head"], other["head"])
 
     def test_race(self):
         self.pair()
