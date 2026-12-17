@@ -449,9 +449,8 @@ def save(repo, args, config):
                   (old["files"] or any((args.work / "files").iterdir())))
     files, project = collect(args, old, task, repo.key, (lambda: Drive(config)) if needs_drive else None)
     require(brief == read_brief(brief_path), "上传过程中交接记录已改变")
-    require(not args.done or result_text or files or any(m.get('role') == 'assistant'
-            and m.get('text') for messages in sessions.values() for m in messages),
-            '完成任务必须保存实际结果，请用 --result-text 指定正文，或带入产物文件/含结果的聊天')
+    require(not args.done or result_text or files,
+            '完成任务必须保存实际结果，请用 --result-text 指定最终正文，或带入产物文件；仅保存聊天不算结果交付')
     record = {"task": task, "version": old.get("version", 0) + 1, "brief": brief,
               "saved": utc(), "files": files, "project": project, "threads": related(old),
               "references": references,

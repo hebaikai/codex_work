@@ -210,7 +210,15 @@ class SyncTests(unittest.TestCase):
         item = dict(type='response_item', payload=dict(type='message', role='assistant',
                     content=[dict(type='output_text', text='历史聊天里的最终周报 RESULT-LEGACY')]))
         (home/('rollout-'+'a'*36+'.jsonl')).write_bytes(vault.encode(item)+b'\n')
-        final = self.run_cmd('A', 'save', '--brief', self.brief, '--done', '--chat', include_result=False)
+        final = self.run_cmd('A', 'save', '--brief', self.brief, '--chat')
+        legacy = vault.Repository(self.origin)
+        try:
+            legacy.load_key()
+            record = legacy.read(sync.branch(final['task']))
+            record.update(status='done', version=record['version']+1)
+            final['head'] = legacy.publish(sync.branch(final['task']), record)
+        finally:
+            legacy.close()
         result = self.run_cmd('B')
         self.assertEqual(result['action'], 'result_ready')
         self.assertFalse(result['result_missing'])
@@ -223,6 +231,13 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(Problem, '必须保存实际结果'):
             self.run_cmd('A', 'save', '--brief', self.brief, '--done', include_result=False)
         self.assertEqual(self.run_cmd('A', 'list'), [])
+        home = self.root/'sessions'
+        home.mkdir()
+        item = dict(type='response_item', payload=dict(type='message', role='assistant',
+                    content=[dict(type='output_text', text='我会开始处理')]))
+        (home/('rollout-'+'a'*36+'.jsonl')).write_bytes(vault.encode(item)+b'\n')
+        with self.assertRaisesRegex(Problem, '仅保存聊天'):
+            self.run_cmd('A', 'save', '--brief', self.brief, '--done', '--chat', include_result=False)
 
     def test_old_data_upgrades_without_changing_task_history(self):
         vault.HOME = self.root/'A'
