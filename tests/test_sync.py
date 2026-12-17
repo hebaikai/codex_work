@@ -145,7 +145,8 @@ class SyncTests(unittest.TestCase):
         self.origin = (self.root / "remote.git").as_posix()
         subprocess.check_call(["git", "init", "--bare", "-q", self.origin])
         for mocked in [patch.object(sync, "Drive", MockDrive), patch.object(vault, "HOME", self.root / "A"),
-                       patch.object(contents, "HOME", self.root / "private")]:
+                       patch.object(contents, "HOME", self.root / "private"),
+                       patch.object(sync, 'delivery_parent', return_value=self.root/'results')]:
             mocked.start()
             self.addCleanup(mocked.stop)
         for key, value in {"CODEX_HOME": str(self.root), "CODEX_THREAD_ID": "a"*36}.items():
@@ -157,12 +158,17 @@ class SyncTests(unittest.TestCase):
         MockDrive.files = {"input": b"business-source"}
         MockDrive.broken = False
         self.brief = self.root / "brief.json"
+        self.result_text = self.root / 'final-result.md'
+        self.result_text.write_text('合成任务的最终交付结果', encoding='utf-8')
         sync.write_json(self.brief, dict(title="出库核对", goal="按店铺核对", last_request="补齐", done="表头", next="汇总"))
 
-    def run_cmd(self, pc, *args, repo=None):
+    def run_cmd(self, pc, *args, repo=None, include_result=True):
         vault.HOME = self.root / pc
         os.environ["CODEX_THREAD_ID"] = pc.lower()*36
-        cli = sync.parse([str(x) for x in args])
+        values = [str(x) for x in args]
+        if '--done' in values and '--result-text' not in values and include_result:
+            values.extend(['--result-text', str(self.result_text)])
+        cli = sync.parse(values)
         if repo:
             return sync.execute(repo, cli)
         r = vault.Repository(self.origin)
@@ -175,6 +181,48 @@ class SyncTests(unittest.TestCase):
         self.run_cmd("A", "setup", "--first")
         self.assertEqual(self.run_cmd('B', 'setup')['access'], 'repository-readers')
         self.assertFalse((self.root/'B'/'master').exists())
+
+    def test_completed_output_is_delivered_and_cached_without_changing_remote(self):
+        self.pair()
+        first = self.run_cmd('A', 'save', '--brief', self.brief)
+        b = self.run_cmd('B', 'restore', first['task'], '--into', self.root)
+        self.result_text.write_text('# B完成的结果\n\n结果标记 RESULT-B-731', encoding='utf-8')
+        final = self.run_cmd('B', 'save', '--work', b['work'], '--done')
+        with patch.object(vault.Repository, 'publish', side_effect=AssertionError('unexpected write')):
+            result = self.run_cmd('A', 'auto', '--local-progress')
+            self.assertEqual(result['action'], 'result_ready')
+            self.assertTrue(result['exact_result'])
+            self.assertIn('RESULT-B-731', Path(result['result_files'][0]).read_text(encoding='utf-8'))
+            self.assertEqual(self.run_cmd('A', 'status', first['task'])['base_head'], first['head'])
+            self.assertEqual(self.run_cmd('A', 'status', first['task'])['head'], final['head'])
+            cached = self.run_cmd('A')
+            self.assertTrue(cached['cached'])
+            self.assertEqual(cached['work'], result['work'])
+            Path(cached['result_files'][0]).write_text('用户本地批注', encoding='utf-8')
+            refreshed = self.run_cmd('A')
+            self.assertNotEqual(refreshed['work'], cached['work'])
+            self.assertEqual(Path(cached['result_files'][0]).read_text(encoding='utf-8'), '用户本地批注')
+
+    def test_legacy_result_in_chat_is_exported(self):
+        self.pair()
+        home = self.root/'sessions'
+        home.mkdir()
+        item = dict(type='response_item', payload=dict(type='message', role='assistant',
+                    content=[dict(type='output_text', text='历史聊天里的最终周报 RESULT-LEGACY')]))
+        (home/('rollout-'+'a'*36+'.jsonl')).write_bytes(vault.encode(item)+b'\n')
+        final = self.run_cmd('A', 'save', '--brief', self.brief, '--done', '--chat', include_result=False)
+        result = self.run_cmd('B')
+        self.assertEqual(result['action'], 'result_ready')
+        self.assertFalse(result['result_missing'])
+        self.assertFalse(result['exact_result'])
+        self.assertIn('RESULT-LEGACY', Path(result['result_files'][0]).read_text(encoding='utf-8'))
+        self.assertEqual(result['head'], final['head'])
+
+    def test_done_without_saved_result_is_rejected(self):
+        self.pair()
+        with self.assertRaisesRegex(Problem, '必须保存实际结果'):
+            self.run_cmd('A', 'save', '--brief', self.brief, '--done', include_result=False)
+        self.assertEqual(self.run_cmd('A', 'list'), [])
 
     def test_old_data_upgrades_without_changing_task_history(self):
         vault.HOME = self.root/'A'
@@ -278,8 +326,8 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.run_cmd("B", "status", task)["work"], b["work"])
         self.lose_ack("B", "save", "--work", b["work"], "--done")
         done = self.run_cmd("B")
-        self.assertEqual((done["action"], done["status"], done["version"]), ("recovered", "done", 3))
-        self.assertEqual(self.run_cmd("B")["action"], "finished")
+        self.assertEqual((done["action"], done["status"], done["version"]), ("result_ready", "done", 3))
+        self.assertEqual(self.run_cmd("B")["action"], "result_ready")
         self.assertEqual(len(MockDrive.files), 2)
         self.assertEqual(len(self.run_cmd("B", "list")), 1)
 
@@ -384,7 +432,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((plan["action"], plan["head"]), ("resume", back["head"]))
         a = self.run_cmd("A", "restore", task, "--expect-head", plan["head"], "--into", self.root)
         self.run_cmd("A", "save", "--work", a["work"], "--done")
-        self.assertEqual(self.run_cmd("B")["action"], "finished")
+        self.assertEqual(self.run_cmd("B")["action"], "result_ready")
 
     def test_auto_selection(self):
         self.pair()
@@ -575,7 +623,7 @@ class SyncTests(unittest.TestCase):
         plan = self.run_cmd("B")
         self.assertEqual((plan["version"], plan["action"]), (1, "save_work"))
         self.run_cmd("B", "save", "--work", plan["work"], "--done")
-        self.assertEqual(self.run_cmd("A")["action"], "conflict")
+        self.assertEqual(self.run_cmd("A")["action"], "result_ready")
         self.assertEqual(self.run_cmd("A", "status", task)["status"], "done")
 
     def test_deleted_task_is_not_recreated(self):

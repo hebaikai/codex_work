@@ -288,6 +288,46 @@ def compare(repo, record, head):
                 local_changes=local_changes(base))
 
 
+def delivery_parent():
+    return Path.cwd() / 'sync-results'
+
+
+def deliver_result(repo, record, head, config):
+    """Read-only hydration of completed output, without claiming or moving the local base."""
+    name = 'delivered-' + digest(encode([thread(), record['task']]))
+    receipt = vault.HOME / name
+    if receipt.is_file():
+        cached = json.loads(vault.unseal(repo.key, name, receipt.read_bytes()))
+        if cached['head'] == head and all(Path(p).is_file() and digest(Path(p).read_bytes()) == sha
+                                         for p, sha in cached['checks'].items()):
+            return dict(cached['result'], cached=True)
+    args = parse(['restore', record['task'], '--preview', '--expect-head', head,
+                  '--into', str(delivery_parent())])
+    restored = restore(repo, args, config)
+    work = Path(restored['work'])
+    text = record.get('result_text')
+    exact = bool(text)
+    if not text:
+        replies = [message['text'] for messages in record.get('sessions', {}).values()
+                   for message in messages if message.get('role') == 'assistant' and message.get('text')]
+        if replies:
+            text = '# 已保存的助手回复\n\n' + '\n\n---\n\n'.join(replies)
+    result_file = None
+    if text:
+        result_file = work / ('result.md' if exact else 'saved-replies.md')
+        atomic_write(result_file, text.encode('utf-8'))
+    files = [str(work / 'files' / path) for path in record['files']]
+    if result_file:
+        files.insert(0, str(result_file))
+    result = dict(work=str(work), result_files=files, exact_result=exact,
+                  result_missing=not bool(files), cached=False)
+    if not files:
+        result['message'] = '远端标记已完成，但只保存了完成说明，没有可交付的结果。'
+    checks = {str(p): digest(p.read_bytes()) for p in work.rglob('*') if p.is_file()}
+    atomic_write(receipt, vault.seal(repo.key, name, encode(dict(head=head, checks=checks, result=result))))
+    return result
+
+
 def auto(repo, args):
     """Read the remote, repair confirmed local receipts, and decide without claiming."""
     if args.task:
@@ -303,10 +343,11 @@ def auto(repo, args):
                   (thread() in r["threads"] or base_path(r["task"]).is_file())]
         if args.local_progress and not linked:
             return {"action": "save_new" if thread() else "identify"}
-        names = [name for name in (linked or names) if records[name]["status"] != "done"
+        candidates = linked or names
+        names = [name for name in candidates if records[name]["status"] != "done"
                  or (name in linked and pending_path(records[name]["task"], repo.refs[name]).is_file())]
-        if not names and len(linked) == 1:
-            names = linked
+        if not names:
+            names = candidates
         if not names:
             return {"action": "finished" if linked else "empty"}
     if len(names) > 1:
@@ -319,13 +360,18 @@ def auto(repo, args):
     info = summary(record, head)
     recovered = recover_local(repo, record, info)
     if recovered:
+        if record['status'] == 'done':
+            return dict(recovered, **deliver_result(repo, record, head, repo.read('config')),
+                        action='result_ready', recovered=True)
         return recovered
     info.update(compare(repo, record, head))
     dirty = args.local_progress or info["local_changes"]
+    if record['status'] == 'done':
+        result = deliver_result(repo, record, head, repo.read('config'))
+        return dict(info, **result, action='result_ready', needs_review=bool(dirty)
+                    or info['relation'] == 'diverged')
     if info["relation"] == "diverged":
         return dict(info, action="conflict")
-    if record["status"] == "done":
-        return dict(info, action="conflict" if dirty else "finished")
     if record["status"] == "working":
         work = active(record, head)
         if work and thread() and record.get("claimed_thread") == thread():
@@ -379,6 +425,8 @@ def save(repo, args, config):
         old = {}
         brief_path = args.brief
     brief = read_brief(brief_path)
+    result_text = stable(args.result_text).decode('utf-8-sig') if args.result_text else None
+    require(result_text is None or result_text.strip(), '结果正文为空')
     references = dict(old.get('references', {}))
     seen = set()
     for item in args.reference:
@@ -394,16 +442,20 @@ def save(repo, args, config):
         existing = sessions.get(thread(), [])
         require(messages[:len(existing)] == existing, "原聊天已变动或压缩，请用交接记录保留已有对话")
         sessions[thread()] = messages
-    require(len(encode([brief, sessions, references])) <= 16 * 1024 * 1024, "聊天记录超过 16 MiB，改用交接记录")
+    require(len(encode([brief, sessions, references, result_text])) <= 16 * 1024 * 1024, "聊天记录超过 16 MiB，改用交接记录")
     require(not args.keep or not (args.source or args.add or args.project),
             "保留接手权时请把文件直接写入 files 目录")
     needs_drive = args.source or args.add or args.project or (args.work and
                   (old["files"] or any((args.work / "files").iterdir())))
     files, project = collect(args, old, task, repo.key, (lambda: Drive(config)) if needs_drive else None)
     require(brief == read_brief(brief_path), "上传过程中交接记录已改变")
+    require(not args.done or result_text or files or any(m.get('role') == 'assistant'
+            and m.get('text') for messages in sessions.values() for m in messages),
+            '完成任务必须保存实际结果，请用 --result-text 指定正文，或带入产物文件/含结果的聊天')
     record = {"task": task, "version": old.get("version", 0) + 1, "brief": brief,
               "saved": utc(), "files": files, "project": project, "threads": related(old),
               "references": references,
+              "result_text": result_text,
               "saved_by": machine(), "saved_thread": thread(),
               "claimed_thread": thread() if args.keep else None,
               "sessions": sessions, "owner": machine() if args.keep else None,
@@ -516,6 +568,7 @@ def parse(argv=None):
     save_cmd.add_argument("--new-task", action="store_true")
     save_cmd.add_argument("--brief", type=Path)
     save_cmd.add_argument("--chat", action="store_true")
+    save_cmd.add_argument('--result-text', type=Path, help='保存最终交付正文到 Git，接收端自动生成结果文件')
     save_cmd.add_argument("--add", action="append", default=[], metavar="NAME=PATH")
     save_cmd.add_argument("--source", action="append", default=[], metavar="NAME=NODE")
     save_cmd.add_argument("--reference", action="append", default=[], metavar="NAME=LOCATION",
