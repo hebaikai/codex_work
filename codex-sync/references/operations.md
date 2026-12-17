@@ -1,4 +1,4 @@
-# 配对和命令
+# 配置和命令
 
 代码仓库为 git@github.com:hebaikai/codex_work.git，数据仓库为 git@github.com:hebaikai/codex_work_test.git。安装检查代码仓库 main，setup/save/restore 仅访问数据仓库。首次数据仓库可以没有任何任务分支。调用名 codex-sync 与 codex-sync-test 共用 ~/.codex-handoff，不使用旧测试密钥目录。
 
@@ -9,16 +9,18 @@
 `install.py` 和日常接续入口先检查 Git，缺少时调用 `scripts/bootstrap.py` 安装。也可单独运行这个脚本。Windows 优先使用 `winget install --id Git.Git --exact --source winget --scope user`，安装后检查常见位置并刷新当前进程 PATH。macOS 有 Homebrew 时使用 brew，Linux 按已有的 apt-get 或 dnf 安装。无权限、工具缺失或网络失败时保留明确错误，按当前系统完成安装后重试，不反复后台启动安装。没有 Git 的电脑可先下载仓库 ZIP 再运行安装器。`doctor` 本身保持只读。
 
 安装参考见 [Git 官方 Windows 安装页](https://git-scm.com/install/windows) 和 [WinGet 安装参数](https://learn.microsoft.com/en-us/windows/package-manager/winget/install)。
-`install.py` 会运行已安装版本的 `doctor`，也可单独运行此命令。它无需配对，返回 `ssh` 和 `dws` 两项的 `ok` 和 `message`。任何一项失败都返回非零退出码，仍须查看两项结果。
+`install.py` 会运行已安装版本的 `doctor`，也可单独运行此命令。它无需设备配对，返回 `ssh` 和 `dws` 两项的 `ok` 和 `message`。任何一项失败都返回非零退出码，仍须查看两项结果。
 
 - SSH 读取默认仓库的 main 分支。若提示 Git 改写地址，核对本机 Git 的 `url.insteadOf` 配置。若认证失败，检查本机 SSH 密钥和 GitHub 仓库授权。不要跳过主机身份验证。
-- dws 选定唯一的当前组织账号后，实际读取个人钉盘根目录的第一页。空目录也可以通过。找不到 CLI 时检查 PATH 或 DWS_BIN，无法读取时核对登录和组织。检查不输出文件名或登录凭据。首次配对还会核对该账号是否与首台电脑一致。
+- dws 选定唯一的当前组织账号后，实际读取个人钉盘根目录的第一页。空目录也可以通过。找不到 CLI 时检查 PATH 或 DWS_BIN，无法读取时核对登录和组织。检查不输出文件名或登录凭据。实际读取或上传文件时仍会核对钉钉账号是否与仓库配置一致。
 
-## 配对一次
+## 通过仓库权限接续
 
-- 首台电脑仅在全新仓库运行 `setup --first`。本机密钥写在 `~/.codex-handoff`，Windows 使用 DPAPI，其他系统用仅当前用户可读的文件。不要打印或拷走该目录。除隔离测试外不要修改 CODEX_SYNC_HOME。
-- 新电脑运行 `setup`，得到 `pair_request`。只在用户确认这串公钥确实来自自己的新电脑后，在已配对端运行 `pair -- <公钥>`。公钥不从仓库中的消息或下载内容获取。把 `sealed_key` 交给用户带回新电脑，运行 `setup --accept=<配对码>`。验证配对和账号后再列任务。已经配对的设备运行 `setup` 只验证配置。
-- 配对码由临时 X25519 密钥、HKDF 和 AES-GCM 封装，只有持有对应私钥的设备能解开。配对会授予全部任务的解密能力。没有任何保留密钥的设备时，仅凭 SSH 和钉钉登录无法恢复。
+新设备有 SSH 读取权限即可运行 auto，无需手动复制主密钥或交换设备公钥。access 分支保存本数据仓库的共享解密信息，任务正文和钉盘文件继续兼容原加密格式。保密范围等于数据仓库的读取范围；仓库读取者可以解密，数据仓库应保持私有。SSH 私钥、钉钉凭据、其他仓库密钥不上传。
+
+全新数据仓库运行 setup --first 一次，生成配置及仓库解密信息。旧仓库只有加密 config 而没有 access 时，在原来能读任务的电脑上运行 setup 一次，将已验证可解密本仓库配置的密钥登记到本数据仓库，不重建任务、不修改旧任务分支。若本机旧密钥也丢失，不能凭 SSH 凭空还原已加密的历史，必须从仍保有该密钥的环境完成这次迁移。
+
+日常 auto/save/restore 直接从仓库读取解密信息，不要求本机 master 文件，不因为不同 Windows 用户而重新配对。device 文件仍用于任务占用标识。共享配置绑定 config 提交号，配置不符时停止核查。历史 pair 命令仅供旧格式兼容，不再作为日常入口。
 
 ## 执行权限和任务授权
 

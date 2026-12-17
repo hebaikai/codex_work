@@ -58,7 +58,7 @@ def install():
             print(f"[{status}] {label}  {item['message']}", flush=True)
     if check.returncode or not check.stdout:
         sys.exit(f'技能文件已保留。解决上述问题后运行 python -B "{script}" doctor 复查。')
-    print(f'新设备可运行 python -B "{script}" setup 配对。已配对的设备可以直接使用 ${skill_name}。')
+    print(f'有数据仓库 SSH 读取权限即可使用 ${skill_name}，无需设备配对。旧数据请在原设备运行 setup 一次完成迁移。')
 
 
 if __name__ == "__main__":

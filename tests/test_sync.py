@@ -173,11 +173,35 @@ class SyncTests(unittest.TestCase):
 
     def pair(self):
         self.run_cmd("A", "setup", "--first")
-        pub = self.run_cmd("B", "setup")["pair_request"]
-        token = self.run_cmd("A", "pair", "--", pub)["sealed_key"]
-        with self.assertRaises(Problem):
-            self.run_cmd("C", "setup", "--accept=" + token)
-        self.run_cmd("B", "setup", "--accept=" + token)
+        self.assertEqual(self.run_cmd('B', 'setup')['access'], 'repository-readers')
+        self.assertFalse((self.root/'B'/'master').exists())
+
+    def test_old_data_upgrades_without_changing_task_history(self):
+        vault.HOME = self.root/'A'
+        vault.store('master', os.urandom(32))
+        repo = vault.Repository(self.origin)
+        try:
+            repo.key = vault.local('master')
+            repo.publish('config', MockDrive().configure())
+        finally:
+            repo.close()
+        first = self.run_cmd('A', 'save', '--brief', self.brief)
+        self.assertEqual(self.run_cmd('B')['action'], 'upgrade_source')
+        self.assertEqual(self.run_cmd('A', 'setup')['access'], 'repository-readers')
+        found = self.run_cmd('B')
+        self.assertEqual((found['task'], found['head']), (first['task'], first['head']))
+        self.assertEqual(found['action'], 'resume')
+        restored = self.run_cmd('B', 'restore', first['task'], '--into', self.root)
+        self.assertEqual(json.loads((Path(restored['work'])/'brief.json').read_bytes())['goal'], '按店铺核对')
+        self.assertFalse((self.root/'B'/'master').exists())
+
+    def test_repository_access_ignores_unrelated_local_master(self):
+        self.pair()
+        first = self.run_cmd('A', 'save', '--brief', self.brief)
+        vault.HOME = self.root/'C'
+        vault.store('master', os.urandom(32))
+        plan = self.run_cmd('C')
+        self.assertEqual((plan['action'], plan['task']), ('resume', first['task']))
 
     def test_references_roundtrip_without_dingtalk_io(self):
         self.pair()
@@ -335,7 +359,7 @@ class SyncTests(unittest.TestCase):
     def test_auto_handoff(self):
         self.assertEqual(self.run_cmd("A")["action"], "setup_first")
         self.pair()
-        self.assertEqual(self.run_cmd("C")["action"], "pair")
+        self.assertEqual(self.run_cmd("C")["action"], "empty")
         self.assertEqual(self.run_cmd("B")["action"], "empty")
         self.assertEqual(self.run_cmd("A", "auto", "--local-progress")["action"], "save_new")
         initial = self.run_cmd("A", "save", "--brief", self.brief)
@@ -475,7 +499,7 @@ class SyncTests(unittest.TestCase):
         task = first["task"]
         r = vault.Repository(self.origin)
         self.addCleanup(r.close)
-        r.key = vault.local("master")
+        r.load_key()
         name = sync.branch(task)
         # Same author, thread, version and clock, but a different Git commit.
         r.publish(name, r.read(name))
@@ -494,7 +518,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.run_cmd("A", "auto", "--task", task)["relation"], "remote_ahead")
         r = vault.Repository(self.origin)
         self.addCleanup(r.close)
-        r.key = vault.local("master")
+        r.load_key()
         base = sync.baseline(r, task)
         # Simulate a local v1 from a different history, also known to the server.
         base["head"] = other["head"]

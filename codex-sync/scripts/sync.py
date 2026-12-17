@@ -68,25 +68,23 @@ def doctor():
 
 def setup(repo, args):
     exists = (vault.HOME / "master").exists()
-    receiver = code(public(device()))
     if args.first:
-        require(not repo.refs, "已有远端记录，请使用 setup 配对")
+        require(not repo.refs, "已有远端记录，请运行 setup 读取，不要重新初始化")
         config = Drive().configure()
         if not exists:
             vault.store("master", secrets.token_bytes(32))
         repo.key = vault.local("master")
         repo.publish("config", config)
+        repo.share_access()
     else:
-        require("config" in repo.refs, "请先在首台电脑使用 setup --first")
-        if not exists and not args.accept:
-            return {"pair_request": receiver, "next": "在已配对的电脑运行 pair，核对公钥后生成配对码"}
-        require(not (exists and args.accept), "本机已存在密钥，不覆盖")
-        repo.key = vault.unwrap(args.accept) if args.accept else vault.local("master")
+        require("config" in repo.refs, "数据仓库尚未初始化，请运行 setup --first")
+        if 'access' not in repo.refs and not exists and not args.accept:
+            return {'action': 'upgrade_source', 'next': '旧数据仍使用设备密钥，请在原来能读取任务的电脑更新技能并运行 setup 一次。不要重新初始化。'}
+        repo.key = vault.unwrap(args.accept) if args.accept else repo.load_key()
         config = repo.read("config")
-        Drive(config)
-        if not exists:
-            vault.store("master", repo.key)
-    return {"device": machine(), "paired": True, "folder": config["folder"]}
+        repo.share_access()
+    return {"device": machine(), "ready": True, "access": "repository-readers",
+            "folder": config["folder"]}
 
 
 def summary(record, head):
@@ -469,9 +467,12 @@ def restore(repo, args, config):
 def execute(repo, args):
     if args.cmd == "setup":
         return setup(repo, args)
-    if args.cmd == "auto" and not (vault.HOME / "master").exists():
-        return {"action": "pair" if "config" in repo.refs else "setup_first"}
-    repo.key = vault.local("master")
+    if args.cmd == 'auto':
+        if 'config' not in repo.refs:
+            return {'action': 'setup_first'}
+        if 'access' not in repo.refs and not (vault.HOME / 'master').exists():
+            return {'action': 'upgrade_source', 'next': '请在原来能读取任务的电脑更新技能并运行 setup 一次，保留原有任务，不重新初始化。'}
+    repo.load_key()
     config = repo.read("config")
     require(config["schema"] == 1, "请更新技能")
     if args.cmd == "auto":

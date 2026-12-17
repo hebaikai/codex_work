@@ -49,7 +49,7 @@ def unseal(key, label, blob):
     try:
         return AESGCM(key).decrypt(blob[:12], blob[12:], ("codex-sync/1/" + label).encode())
     except InvalidTag:
-        raise Problem("解密校验失败。检查配对码、设备密钥和远端数据。") from None
+        raise Problem("解密校验失败。检查仓库解密信息和远端数据完整性。") from None
 
 
 def protect(raw, decrypt=False):
@@ -80,7 +80,7 @@ def store(name, raw):
 
 def local(name):
     path = HOME / name
-    require(path.is_file(), "本机尚未配对，请运行 setup")
+    require(path.is_file(), "本机缺少旧版密钥，请在原设备核对迁移")
     return protect(path.read_bytes(), True)
 
 
@@ -202,7 +202,30 @@ class Repository:
             self.run("merge-base", "--is-ancestor", revision, head)
             head = revision
         blob = self.run("cat-file", "blob", head + ":snapshot")
-        return json.loads(unseal(self.key, name, blob))
+        return json.loads(blob if name == 'access' else unseal(self.key, name, blob))
+
+    def load_key(self):
+        if 'access' in self.refs:
+            access = self.read('access')
+            require(access.get('mode') == 'repository-readers-v1'
+                    and access.get('config_head') == self.refs.get('config'),
+                    '仓库读取配置不匹配，请在原设备核对配置，不要重新初始化')
+            self.key = parse(access['data_key'], 32)
+        else:
+            self.key = local('master')
+        self.read('config')
+        return self.key
+
+    def share_access(self):
+        # The data key is intentionally readable by everyone with repository access.
+        # It unlocks only this repository's task data, never SSH or DingTalk credentials.
+        require('config' in self.refs, '请先初始化任务数据仓库')
+        self.read('config')
+        if 'access' in self.refs:
+            self.load_key()
+            return
+        self.publish('access', {'mode': 'repository-readers-v1',
+                               'config_head': self.refs['config'], 'data_key': code(self.key)})
 
     def follows(self, name, previous):
         """Check actual task history, including claims which do not increment version."""
@@ -227,9 +250,9 @@ class Repository:
         require(current == expected, "仓库状态已变化，未发布。保留本地修改，请重新运行 auto")
 
     def publish(self, name, value, before_push=None):
-        require(re.fullmatch(r"config|tasks/[0-9a-f]{16}", name), "分支标识错误")
+        require(re.fullmatch(r"config|access|tasks/[0-9a-f]{16}", name), "分支标识错误")
         blob = self.run("hash-object", "-w", "--stdin",
-                        data=seal(self.key, name, encode(value)))
+                        data=encode(value) if name == 'access' else seal(self.key, name, encode(value)))
         tree = self.run("mktree", data=b"100644 blob " + blob + b"\tsnapshot\n").decode()
         expected = self.refs.get(name, "")
         parent = ["-p", expected] if expected else []
