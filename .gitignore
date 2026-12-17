@@ -16,3 +16,4 @@
 !/codex-sync/scripts/vault.py
 !/codex-sync/scripts/drive.py
 !/codex-sync/scripts/contents.py
+!/codex-sync/scripts/bootstrap.py

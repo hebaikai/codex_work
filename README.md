@@ -25,7 +25,9 @@
 
 ## 第二台电脑首次使用
 
-在这台电脑准备好 Git、Python 3.10 或更新版、能访问仓库的 SSH 密钥和钉钉 dws CLI。两台电脑使用同一个钉钉组织账号，各自登录，分别配置 SSH。若找不到 dws，设置环境变量 `DWS_BIN` 指向本机 dws 可执行文件。
+在这台电脑准备好 Python 3.10 或更新版、能访问仓库的 SSH 密钥和钉钉 dws CLI。Git 缺失时安装器会尝试安装，两台电脑使用同一个钉钉组织账号，各自登录，分别配置 SSH。若找不到 dws，设置环境变量 `DWS_BIN` 指向本机 dws 可执行文件。
+
+如果电脑没有 Git，先通过 GitHub 仓库页面的 Code → Download ZIP 下载并解压。让 Codex 在解压目录执行 `python -m pip install -r requirements.txt` 和 `python install.py`。安装器会先检查 Git，再尝试安装，随后检查 SSH 和钉盘。Windows 使用 winget 安装当前用户的 Git；如果没有 winget 或权限不足，把提示交给 Codex 继续处理。首次通过压缩包安装无需先执行 git clone。
 
 在 PowerShell 的空闲工作目录运行以下命令，也可以把本节交给新电脑上的 Codex 执行。
 

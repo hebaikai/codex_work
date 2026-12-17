@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 import vault
+from bootstrap import ensure_git, BootstrapError
 from vault import Problem, code, device, digest, encode, public, require
 from contents import collect, inventory, project, read_brief, receive, stable, transcript, validate_names
 from drive import Drive
@@ -526,6 +527,7 @@ def main():
         if not all(item["ok"] for item in report.values()):
             sys.exit(1)
         return
+    ensure_git()
     repo = vault.Repository()
     try:
         print(json.dumps(execute(repo, args), ensure_ascii=False, indent=2))
@@ -538,7 +540,7 @@ if __name__ == "__main__":
     sys.stderr.reconfigure(encoding="utf-8")
     try:
         main()
-    except (Problem, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as err:
-        detail = str(err) if isinstance(err, (Problem, OSError, KeyError)) else type(err).__name__
+    except (Problem, BootstrapError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as err:
+        detail = str(err) if isinstance(err, (Problem, BootstrapError, OSError, KeyError)) else type(err).__name__
         print(json.dumps({"error": detail}, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)

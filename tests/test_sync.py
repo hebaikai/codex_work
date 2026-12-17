@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "codex-sync" / "scripts"))
 import contents
+import bootstrap
 import drive
 import sync
 import vault
@@ -73,6 +74,40 @@ class DoctorTests(unittest.TestCase):
         report = self.run_check()
         self.assertFalse(report["dws"]["ok"])
         self.assertEqual(len(self.calls), 3)
+
+
+class BootstrapTests(unittest.TestCase):
+    def test_existing_git_does_not_install(self):
+        with patch.object(bootstrap, 'find_git', return_value='existing/git'), \
+             patch.object(bootstrap, 'install_command', side_effect=AssertionError('unexpected install')):
+            self.assertEqual(bootstrap.ensure_git(), 'existing/git')
+
+    def test_missing_git_installs_then_rechecks(self):
+        with patch.object(bootstrap, 'find_git', side_effect=[None, 'new/git']), \
+             patch.object(bootstrap, 'install_command', return_value=['installer']), \
+             patch.object(bootstrap.subprocess, 'run', return_value=subprocess.CompletedProcess([],0)) as call:
+            self.assertEqual(bootstrap.ensure_git(), 'new/git')
+            self.assertEqual(call.call_args.args[0], ['installer'])
+
+    def test_install_failure_does_not_claim_success(self):
+        with patch.object(bootstrap, 'find_git', return_value=None), \
+             patch.object(bootstrap, 'install_command', return_value=['installer']), \
+             patch.object(bootstrap.subprocess, 'run', return_value=subprocess.CompletedProcess([],1)):
+            with self.assertRaisesRegex(bootstrap.BootstrapError, '仍不可用'):
+                bootstrap.ensure_git()
+
+    def test_windows_user_install(self):
+        with patch.object(bootstrap.sys, 'platform', 'win32'), \
+             patch.object(bootstrap.shutil, 'which', return_value='winget'):
+            command = bootstrap.install_command()
+            self.assertIn('Git.Git', command)
+            self.assertEqual(command[command.index('--scope')+1], 'user')
+
+    def test_windows_without_manager(self):
+        with patch.object(bootstrap.sys, 'platform', 'win32'), \
+             patch.object(bootstrap.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(bootstrap.BootstrapError, 'git-scm.com'):
+                bootstrap.install_command()
 
 
 class MockDrive:

@@ -4,6 +4,9 @@
 
 ## 安装检查和复查
 
+`install.py` 和日常接续入口先检查 Git，缺少时调用 `scripts/bootstrap.py` 安装。也可单独运行这个脚本。Windows 优先使用 `winget install --id Git.Git --exact --source winget --scope user`，安装后检查常见位置并刷新当前进程 PATH。macOS 有 Homebrew 时使用 brew，Linux 按已有的 apt-get 或 dnf 安装。无权限、工具缺失或网络失败时保留明确错误，按当前系统完成安装后重试，不反复后台启动安装。没有 Git 的电脑可先下载仓库 ZIP 再运行安装器。`doctor` 本身保持只读。
+
+安装参考见 [Git 官方 Windows 安装页](https://git-scm.com/install/windows) 和 [WinGet 安装参数](https://learn.microsoft.com/en-us/windows/package-manager/winget/install)。
 `install.py` 会运行已安装版本的 `doctor`，也可单独运行此命令。它无需配对，返回 `ssh` 和 `dws` 两项的 `ok` 和 `message`。任何一项失败都返回非零退出码，仍须查看两项结果。
 
 - SSH 读取默认仓库的 main 分支。若提示 Git 改写地址，核对本机 Git 的 `url.insteadOf` 配置。若认证失败，检查本机 SSH 密钥和 GitHub 仓库授权。不要跳过主机身份验证。

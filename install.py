@@ -18,10 +18,17 @@ source = Path(__file__).resolve().parent / "codex-sync"
 home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 dest = home / "skills" / source.name
 files = ["SKILL.md", "agents/openai.yaml", "references/operations.md",
-         "scripts/vault.py", "scripts/sync.py", "scripts/drive.py", "scripts/contents.py"]
+         "scripts/vault.py", "scripts/sync.py", "scripts/drive.py", "scripts/contents.py",
+         "scripts/bootstrap.py"]
 
 
 def install():
+    sys.path.insert(0, str(source / 'scripts'))
+    from bootstrap import BootstrapError, ensure_git
+    try:
+        ensure_git()
+    except BootstrapError as err:
+        sys.exit(str(err))
     if dest.is_symlink() or (dest.exists() and not (dest / ".codex-sync-installed").is_file()):
         sys.exit(f"已有同名目录，未覆盖：{dest}")
     for name in files:
