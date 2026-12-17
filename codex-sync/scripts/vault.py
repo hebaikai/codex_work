@@ -191,6 +191,22 @@ class Repository:
         blob = self.run("cat-file", "blob", head + ":snapshot")
         return json.loads(unseal(self.key, name, blob))
 
+    def follows(self, name, previous):
+        """Check actual task history, including claims which do not increment version."""
+        require(re.fullmatch("[0-9a-f]{40}", previous), "本机基准提交号无效")
+        head = self.refs[name]
+        # Use a separate bare repo for metadata only. This keeps the snapshot fetch
+        # shallow and prevents preview/history inspection from changing our base.
+        with tempfile.TemporaryDirectory() as history:
+            self.run("init", "--bare", "-q", history)
+            git = ("-C", history)
+            self.run(*git, "fetch", "--quiet", "--no-tags", "--filter=tree:0",
+                     self.remote, PREFIX + name)
+            require(self.run(*git, "rev-parse", "FETCH_HEAD") == head.encode(),
+                    "核对历史时仓库已变化，请重新运行 auto")
+            chain = self.run(*git, "rev-list", "--first-parent", head).splitlines()
+            return previous.encode() in chain[1:]
+
     def check_current(self, name):
         ref = PREFIX + name
         current = self.run("ls-remote", "--refs", self.remote, ref).split()

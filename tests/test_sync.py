@@ -345,6 +345,56 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(Problem, "历史不一致"):
             self.run_cmd("A", "restore", task, "--into", self.root)
 
+    def test_higher_version_must_include_previous_commit(self):
+        self.pair()
+        first = self.run_cmd("A", "save", "--brief", self.brief)
+        other = self.run_cmd("A", "save", "--brief", self.brief, "--new-task")
+        task = first["task"]
+        b = self.run_cmd("B", "restore", task, "--into", self.root)
+        self.run_cmd("B", "save", "--work", b["work"])
+        self.assertEqual(self.run_cmd("A", "auto", "--task", task)["relation"], "remote_ahead")
+        r = vault.Repository(self.origin)
+        self.addCleanup(r.close)
+        r.key = vault.local("master")
+        base = sync.baseline(r, task)
+        # Simulate a local v1 from a different history, also known to the server.
+        base["head"] = other["head"]
+        with patch.object(sync, "baseline", return_value=base):
+            plan = self.run_cmd("A", "auto", "--task", task)
+            self.assertEqual((plan["relation"], plan["action"]), ("diverged", "conflict"))
+            with self.assertRaisesRegex(Problem, "历史不一致"):
+                self.run_cmd("A", "restore", task, "--into", self.root,
+                             "--expect-head", plan["head"], "--reconcile")
+            view = self.run_cmd("A", "restore", task, "--into", self.root, "--preview")
+            self.assertTrue(view["preview"])
+
+    def test_missing_base_in_old_chat_is_read_only_until_review(self):
+        self.pair()
+        first = self.run_cmd("A", "save", "--brief", self.brief)
+        task = first["task"]
+        with patch.object(sync, "baseline", return_value=None):
+            plan = self.run_cmd("A")
+            self.assertEqual((plan["relation"], plan["action"]), ("missing_base", "review"))
+            self.assertEqual(self.run_cmd("A", "auto", "--local-progress")["action"], "conflict")
+            self.assertEqual(self.run_cmd("B")["action"], "resume")
+            with self.assertRaisesRegex(Problem, "缺少本机基准"):
+                self.run_cmd("A", "restore", task, "--into", self.root, "--expect-head", first["head"])
+            view = self.run_cmd("A", "restore", task, "--preview", "--into", self.root)
+            self.assertEqual(view["head"], first["head"])
+            self.assertEqual(self.run_cmd("A")["action"], "review")
+            claim = self.run_cmd("A", "restore", task, "--into", self.root,
+                                 "--expect-head", first["head"], "--reconcile")
+            self.assertEqual(self.run_cmd("A")["action"], "review")
+            with self.assertRaisesRegex(Problem, "不能直接交回"):
+                self.run_cmd("A", "save", "--work", claim["work"])
+            with self.assertRaisesRegex(Problem, "过期"):
+                self.run_cmd("A", "save", "--work", claim["work"], "--reviewed",
+                             "--expect-head", first["head"])
+            latest = self.run_cmd("A", "save", "--work", claim["work"], "--reviewed",
+                                  "--expect-head", claim["head"])
+        self.assertEqual(latest["version"], 2)
+        self.assertEqual(self.run_cmd("A")["action"], "already_saved")
+
     def test_remote_changes_during_upload(self):
         self.pair()
         task = self.run_cmd("A", "save", "--brief", self.brief)["task"]

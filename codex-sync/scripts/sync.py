@@ -198,13 +198,15 @@ def local_changes(base):
 def compare(repo, record, head):
     base = baseline(repo, record["task"])
     if not base:
-        return {"relation": "unknown", "local_changes": []}
-    if base["head"] == head and base["version"] == record["version"]:
-        relation = "equal"
-    elif record["version"] > base["version"]:
-        relation = "remote_ahead"
-    elif record["version"] == base["version"] and record["status"] == "working":
-        relation = "claim_changed"
+        linked = thread() and thread() in record["threads"]
+        return {"relation": "missing_base" if linked else "unknown", "local_changes": []}
+    same_version = record["version"] == base["version"]
+    if base["head"] == head:
+        relation = "equal" if same_version else "diverged"
+    elif record["version"] > base["version"] or (same_version and record["status"] == "working"):
+        relation = "claim_changed" if same_version else "remote_ahead"
+        if not repo.follows(branch(record["task"]), base["head"]):
+            relation = "diverged"
     else:
         relation = "diverged"
     return dict(relation=relation, base_head=base["head"], base_version=base["version"],
@@ -247,10 +249,14 @@ def auto(repo, args):
         return dict(info, action="conflict" if dirty else "finished")
     if record["status"] == "working":
         work = active(record, head)
-        if work and thread() and record.get("claimed_thread") == thread() and info["relation"] in ("equal", "unknown"):
-            return dict(info, action="save_work", work=work)
+        if work and thread() and record.get("claimed_thread") == thread():
+            if info["relation"] == "equal":
+                return dict(info, action="save_work", work=work)
+            return dict(info, action="review", work=work)
         return dict(info, action="busy")
     require(record["status"] == "ready", "未知的任务状态，请更新技能")
+    if info["relation"] == "missing_base":
+        return dict(info, action="conflict" if dirty else "review")
     same_save = (info["relation"] == "equal" and thread() and record.get("saved_thread") == thread()
                  and record.get("saved_by") == machine())
     if dirty:
@@ -269,15 +275,18 @@ def save(repo, args, config):
         name = branch(task)
         old = repo.read(name)
         head = repo.refs[name]
-        base = baseline(repo, task)
-        require(active(old, head) == str(args.work)
-                and (not args.expect_head or args.expect_head == head)
-                and (not base or (base["head"] == head and base["version"] == old["version"])),
+        require(active(old, head) == str(args.work) and (not args.expect_head or args.expect_head == head),
                 f"工作副本已过期或未接手。仓库为 v{old['version']}，请保留修改并重新运行 auto")
+        base = baseline(repo, task)
+        if thread() and (not base or base["head"] != head or base["version"] != old["version"]):
+            require(args.reviewed and args.expect_head == head and thread()
+                    and old.get("claimed_thread") == thread()
+                    and compare(repo, old, head)["relation"] != "diverged",
+                    "本机基准缺失或已过期，先预览仓库并核对当前工作目录，不能直接交回")
         repo.check_current(name)
         brief_path = args.work / "brief.json"
     else:
-        require(args.brief and not args.keep and not args.expect_head,
+        require(args.brief and not args.keep and not args.expect_head and not args.reviewed,
                 "新任务需指定 --brief，已有任务请用 --work")
         require(not (args.brief.parent / "handoff.json").exists(), "已有接续目录不能当作新任务上传")
         if thread() and not args.new_task:
@@ -330,6 +339,9 @@ def restore(repo, args, config):
     if not preview:
         state = compare(repo, record, head)
         require(state["relation"] != "diverged", "仓库版本回退或历史不一致，只能先预览核对")
+        if state["relation"] == "missing_base" and not args.take_over:
+            require(args.reconcile and args.expect_head == head,
+                    "旧聊天缺少本机基准，请先预览核对，不能直接接手")
         if state["local_changes"] and not args.take_over:
             require(args.expect_head == head and
                     (state["relation"] == "equal" or args.reconcile),
@@ -416,6 +428,7 @@ def parse(argv=None):
     save_cmd = commands.add_parser("save")
     save_cmd.add_argument("--work", type=Path)
     save_cmd.add_argument("--expect-head")
+    save_cmd.add_argument("--reviewed", action="store_true")
     save_cmd.add_argument("--new-task", action="store_true")
     save_cmd.add_argument("--brief", type=Path)
     save_cmd.add_argument("--chat", action="store_true")
