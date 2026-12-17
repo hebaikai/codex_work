@@ -14,7 +14,7 @@ import time
 import vault
 from bootstrap import ensure_git, BootstrapError
 from vault import Problem, code, device, digest, encode, public, require
-from contents import collect, inventory, project, read_brief, receive, stable, transcript, validate_names
+from contents import collect, inspect, inventory, name_ok, project, read_brief, receive, stable, transcript, validate_names
 from drive import Drive
 
 
@@ -92,6 +92,8 @@ def setup(repo, args):
 def summary(record, head):
     info = {k: record[k] for k in ("task", "version", "status", "saved", "owner")}
     info.update(head=head, title=record["brief"]["title"], files=len(record["files"]),
+                source_references=len(record.get('references', {})),
+                conversation_messages=sum(len(v) for v in record.get('sessions', {}).values()),
                 this_thread=bool(thread() and thread() in record["threads"]),
                 this_device=machine() == record["owner"])
     return info
@@ -185,7 +187,8 @@ def finish_local(repo, record, result, intent):
         require(folder_identity(work) == intent["folder_id"] and (work / "files").is_dir()
                 and (work / "brief.json").is_file(), "原接续目录已变化，请保留文件并先核对工作目录")
         if intent["operation"] == "keep":
-            write_json(work / "sources.json", {"project": record["project"], "files": record["files"]})
+            write_json(work / "sources.json", {"project": record["project"], "files": record["files"],
+                                               "references": record.get("references", {})})
             write_json(work / "conversation.json", record["sessions"])
         write_json(work / "handoff.json", dict(result, work=str(work), preview=False))
         bind(work, result)
@@ -377,13 +380,22 @@ def save(repo, args, config):
         old = {}
         brief_path = args.brief
     brief = read_brief(brief_path)
+    references = dict(old.get('references', {}))
+    seen = set()
+    for item in args.reference:
+        label, separator, location = item.partition('=')
+        require(separator and location.strip() and label not in seen, '来源需为唯一的 名称=地址或节点号')
+        name_ok(label)
+        inspect(encode(location))
+        references[label] = location
+        seen.add(label)
     sessions = old.get("sessions", {})
     if args.chat:
         messages = transcript(thread())
         existing = sessions.get(thread(), [])
         require(messages[:len(existing)] == existing, "原聊天已变动或压缩，请用交接记录保留已有对话")
         sessions[thread()] = messages
-    require(len(encode([brief, sessions])) <= 16 * 1024 * 1024, "聊天记录超过 16 MiB，改用交接记录")
+    require(len(encode([brief, sessions, references])) <= 16 * 1024 * 1024, "聊天记录超过 16 MiB，改用交接记录")
     require(not args.keep or not (args.source or args.add or args.project),
             "保留接手权时请把文件直接写入 files 目录")
     needs_drive = args.source or args.add or args.project or (args.work and
@@ -392,6 +404,7 @@ def save(repo, args, config):
     require(brief == read_brief(brief_path), "上传过程中交接记录已改变")
     record = {"task": task, "version": old.get("version", 0) + 1, "brief": brief,
               "saved": utc(), "files": files, "project": project, "threads": related(old),
+              "references": references,
               "saved_by": machine(), "saved_thread": thread(),
               "claimed_thread": thread() if args.keep else None,
               "sessions": sessions, "owner": machine() if args.keep else None,
@@ -440,7 +453,8 @@ def restore(repo, args, config):
                 f.write(raw)
     write_json(work / "brief.json", record["brief"])
     write_json(work / "conversation.json", record["sessions"])
-    write_json(work / "sources.json", {"project": record["project"], "files": record["files"]})
+    write_json(work / "sources.json", {"project": record["project"], "files": record["files"],
+                                       "references": record.get("references", {})})
     if not preview:
         record.update(owner=machine(), status="working", claimed=utc(), threads=related(record),
                       claimed_thread=thread())
@@ -502,6 +516,8 @@ def parse(argv=None):
     save_cmd.add_argument("--chat", action="store_true")
     save_cmd.add_argument("--add", action="append", default=[], metavar="NAME=PATH")
     save_cmd.add_argument("--source", action="append", default=[], metavar="NAME=NODE")
+    save_cmd.add_argument("--reference", action="append", default=[], metavar="NAME=LOCATION",
+                          help="只保存来源位置，接手端按需收集，不在交接时下载或重传")
     save_cmd.add_argument("--project", type=Path)
     end = save_cmd.add_mutually_exclusive_group()
     end.add_argument("--keep", action="store_true")

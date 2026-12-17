@@ -179,6 +179,23 @@ class SyncTests(unittest.TestCase):
             self.run_cmd("C", "setup", "--accept=" + token)
         self.run_cmd("B", "setup", "--accept=" + token)
 
+    def test_references_roundtrip_without_dingtalk_io(self):
+        self.pair()
+        with patch.object(sync, 'Drive', side_effect=AssertionError('unexpected dingtalk io')):
+            first = self.run_cmd('A', 'save', '--brief', self.brief,
+                                 '--reference', '订单=https://example.com/order',
+                                 '--reference', '群消息=synthetic-chat-fixture')
+            restored = self.run_cmd('B', 'restore', first['task'], '--into', self.root)
+            sources = json.loads((Path(restored['work']) / 'sources.json').read_bytes())
+            self.assertEqual(sources['references']['订单'], 'https://example.com/order')
+            self.assertEqual(sources['files'], {})
+            latest = self.run_cmd('B', 'save', '--work', restored['work'])
+            again = self.run_cmd('A', 'restore', first['task'], '--into', self.root)
+            self.assertEqual(json.loads((Path(again['work'])/'sources.json').read_bytes())['references'],
+                             sources['references'])
+            self.assertEqual(latest['version'], 2)
+            self.assertEqual(len(MockDrive.files), 1)
+
     def test_unchanged_files_save_without_drive_calls(self):
         self.pair()
         task = self.run_cmd('A', 'save', '--brief', self.brief, '--source', 'input.csv=input')['task']
