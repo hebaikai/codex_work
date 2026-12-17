@@ -15,8 +15,11 @@ except (ImportError, AttributeError):
     sys.exit("请先运行 python -m pip install -r requirements.txt")
 
 source = Path(__file__).resolve().parent / "codex-sync"
+if not source.exists():
+    source = source.with_name('codex-sync-test')
 home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-dest = home / "skills" / source.name
+skill_name = 'codex-sync-test' if '--test' in sys.argv else source.name
+dest = home / "skills" / skill_name
 files = ["SKILL.md", "agents/openai.yaml", "references/operations.md",
          "scripts/vault.py", "scripts/sync.py", "scripts/drive.py", "scripts/contents.py",
          "scripts/bootstrap.py"]
@@ -29,7 +32,8 @@ def install():
         ensure_git()
     except BootstrapError as err:
         sys.exit(str(err))
-    if dest.is_symlink() or (dest.exists() and not (dest / ".codex-sync-installed").is_file()):
+    if dest.is_symlink() or (dest.exists() and not any((dest / n).is_file() for n in
+                                ('.codex-sync-installed', '.codex-sync-test-installed'))):
         sys.exit(f"已有同名目录，未覆盖：{dest}")
     for name in files:
         target = dest / name
@@ -37,7 +41,10 @@ def install():
             sys.exit("安装路径不在技能目录内")
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
-            tmp.write((source / name).read_bytes())
+            raw = (source / name).read_bytes()
+            if name in ('SKILL.md', 'agents/openai.yaml', 'references/operations.md') and skill_name != 'codex-sync':
+                raw = raw.decode('utf-8').replace('codex-sync-test', 'codex-sync').replace('codex-sync', skill_name).encode('utf-8')
+            tmp.write(raw)
         Path(tmp.name).replace(target)
     (dest / ".codex-sync-installed").touch()
     print(f"已安装到 {dest}，正在检查 Git SSH 和钉盘读取权限。", flush=True)
@@ -51,7 +58,7 @@ def install():
             print(f"[{status}] {label}  {item['message']}", flush=True)
     if check.returncode or not check.stdout:
         sys.exit(f'技能文件已保留。解决上述问题后运行 python -B "{script}" doctor 复查。')
-    print(f'新设备可运行 python -B "{script}" setup 配对。已配对的设备可以直接使用 $codex-sync。')
+    print(f'新设备可运行 python -B "{script}" setup 配对。已配对的设备可以直接使用 ${skill_name}。')
 
 
 if __name__ == "__main__":

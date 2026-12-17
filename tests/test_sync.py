@@ -21,7 +21,7 @@ class DoctorTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.responses = [
-            (0, vault.REMOTE.encode()),
+            (0, vault.CODE_REMOTE.encode()),
             (0, b"a"*40 + b"\trefs/heads/main\n"),
             (0, {"success": True, "profiles": [{"isOrgCurrent": True, "profile": "org:user"}]}),
             (0, {"success": True, "result": {"items": [{"rootFolderId": "root"}]}}),
@@ -34,7 +34,8 @@ class DoctorTests(unittest.TestCase):
             status, payload = self.responses.pop(0)
             stdout = payload if isinstance(payload, bytes) else vault.encode(payload)
             return subprocess.CompletedProcess(cmd, status, stdout, b"permission denied (private data)")
-        with patch.object(drive, "executable", return_value="dws"), patch.object(subprocess, "run", call):
+        with patch.object(vault, 'git_environment', return_value=dict(os.environ)), \
+             patch.object(drive, "executable", return_value="dws"), patch.object(subprocess, "run", call):
             return sync.doctor()
 
     def test_unpaired_read_only(self):
@@ -43,7 +44,7 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual([cmd[:2] for cmd in self.calls], [
             ["git", "ls-remote"], ["git", "ls-remote"], ["dws", "profile"],
             ["dws", "wiki"], ["dws", "drive"]])
-        self.assertEqual(self.calls[1][-2:], [vault.REMOTE, "refs/heads/main"])
+        self.assertEqual(self.calls[1][-2:], [vault.CODE_REMOTE, "refs/heads/main"])
         self.assertEqual(self.calls[-1][2:5], ["+list", "--folder", "root"])
         self.assertEqual(self.calls[-1][-2:], ["--profile", "org:user"])
 
@@ -57,7 +58,8 @@ class DoctorTests(unittest.TestCase):
     def test_url_rewrite_and_missing_cli(self):
         self.responses[0] = (0, b"https://example.org/repo.git")
         with patch.object(drive, "executable", side_effect=FileNotFoundError):
-            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+            with patch.object(vault, 'git_environment', return_value=dict(os.environ)), \
+                 patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                     [], 0, self.responses[0][1], b"")):
                 report = sync.doctor()
         self.assertIn("非 SSH", report["ssh"]["message"])
@@ -77,6 +79,10 @@ class DoctorTests(unittest.TestCase):
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_code_repository_cannot_store_tasks(self):
+        self.assertNotEqual(vault.CODE_REMOTE, vault.REMOTE)
+        with self.assertRaisesRegex(Problem, '代码仓库'):
+            vault.Repository(vault.CODE_REMOTE)
     def test_existing_git_does_not_install(self):
         with patch.object(bootstrap, 'find_git', return_value='existing/git'), \
              patch.object(bootstrap, 'install_command', side_effect=AssertionError('unexpected install')):
@@ -172,6 +178,14 @@ class SyncTests(unittest.TestCase):
         with self.assertRaises(Problem):
             self.run_cmd("C", "setup", "--accept=" + token)
         self.run_cmd("B", "setup", "--accept=" + token)
+
+    def test_unchanged_files_save_without_drive_calls(self):
+        self.pair()
+        task = self.run_cmd('A', 'save', '--brief', self.brief, '--source', 'input.csv=input')['task']
+        work = self.run_cmd('B', 'restore', task, '--into', self.root)['work']
+        with patch.object(sync, 'Drive', side_effect=AssertionError('unexpected dws call')):
+            latest = self.run_cmd('B', 'save', '--work', work)
+        self.assertEqual(latest['version'], 2)
 
     def lose_ack(self, pc, *args):
         repo = vault.Repository(self.origin)

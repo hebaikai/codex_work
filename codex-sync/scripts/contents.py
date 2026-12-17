@@ -26,7 +26,7 @@ def name_ok(name):
         lower = item.lower()
         require(item and item == item.rstrip(". ") and not re.search(r'[<>:"\\|?*\x00-\x1f]', item)
                 and not re.fullmatch(r"(?:aux|prn|con|nul|com\d|lpt\d)(?:\..*)?", lower)
-                and lower not in {".git", ".ssh", ".codex", ".codex-sync", ".dws", ".aws",
+                and lower not in {".git", ".ssh", ".codex", ".codex-sync", ".codex-sync-test", ".codex-handoff", ".dws", ".aws",
                                   "auth.json", "credentials.json", "id_rsa", "id_ed25519",
                                   ".npmrc", ".netrc", ".git-credentials"}
                 and not lower.startswith(".env") and not lower.endswith((".key", ".pem", ".pfx", ".p12")),
@@ -58,7 +58,7 @@ def stable(path):
         plain(part)
     require(not path.resolve().is_relative_to(HOME), "禁止同步本机密钥目录")
     for parent in path.parents:
-        if parent.name.lower() in {".git", ".ssh", ".dws", ".aws", ".codex", ".codex-sync"}:
+        if parent.name.lower() in {".git", ".ssh", ".dws", ".aws", ".codex", ".codex-sync", ".codex-sync-test", ".codex-handoff"}:
             raise Problem("禁止从本机账户和密钥目录读取附件")
     name_ok(path.name)
     before = path.stat()
@@ -151,6 +151,11 @@ def receive(drive, key, task, name, meta):
 
 
 def collect(args, previous, task, key, drive):
+    def remote():
+        nonlocal drive
+        if callable(drive):
+            drive = drive()
+        return drive
     root = args.work / "files" if args.work else None
     paths = inventory(root) if root else {}
     specs = dict(paths)
@@ -182,18 +187,17 @@ def collect(args, previous, task, key, drive):
         if path is not None:
             raw = stable(path)
         elif name in sources:
-            raw = drive.download(sources[name])
+            raw = remote().download(sources[name])
         else:
             raw = patch
         inspect(raw)
         require(len(raw) <= MAX_FILE, f"{name} 超过 256 MiB")
         sha = digest(raw)
         if prior.get("sha256") == sha:
-            receive(drive, key, task, name, prior)
             result[name] = prior
         else:
             blob = seal(key, task + "/" + name, raw)
-            result[name] = {"node": drive.upload(blob), "sha256": sha, "size": len(raw),
+            result[name] = {"node": remote().upload(blob), "sha256": sha, "size": len(raw),
                             "cipher_sha256": digest(blob), "origin": sources.get(name, prior.get("origin"))}
     if root:
         require(paths == inventory(root), "上传过程中文件清单已变化，未交接")

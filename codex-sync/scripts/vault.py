@@ -16,9 +16,10 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-REMOTE = "git@github.com:hebaikai/codex_work.git"
+CODE_REMOTE = "git@github.com:hebaikai/codex_work.git"
+REMOTE = "git@github.com:hebaikai/codex_work_test.git"
 PREFIX = "refs/heads/codex/sync/v1/"
-HOME = Path(os.environ.get("CODEX_SYNC_HOME", Path.home() / ".codex-sync")).resolve()
+HOME = Path(os.environ.get("CODEX_SYNC_HOME", Path.home() / ".codex-handoff")).resolve()
 
 
 class Problem(Exception):
@@ -120,20 +121,33 @@ def unwrap(ticket):
     return unseal(exchange(key, raw[:32]), code(public(key)), raw[32:])
 
 
+def git_environment():
+    env = {k: v for k, v in os.environ.items() if k not in {
+        'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'}}
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    if not env.get('GIT_SSH_COMMAND') and not env.get('GIT_SSH'):
+        configured = subprocess.run(['git', 'config', '--get', 'core.sshCommand'],
+                                    capture_output=True, timeout=5, env=env)
+        if configured.returncode == 1:
+            env['GIT_SSH_COMMAND'] = 'ssh -o BatchMode=yes -o ConnectTimeout=10 -o ConnectionAttempts=1'
+    return env
+
+
 def check_ssh():
     # Use the same Git SSH configuration as fetch. Don't report HTTPS rewrites as SSH.
     with tempfile.TemporaryDirectory() as folder:
+        env = git_environment()
         def query(*args):
             return subprocess.run(["git", "ls-remote", *args], cwd=folder,
-                                  env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+                                  env=env,
                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=40)
 
-        url = query("--get-url", REMOTE)
+        url = query("--get-url", CODE_REMOTE)
         require(url.returncode == 0, "Git 无法解析仓库地址")
         effective = url.stdout.strip()
         require(effective.startswith(b"ssh://") or re.fullmatch(rb"git@[^/:\s]+:.+", effective),
                 "Git 将仓库地址改写为非 SSH 地址，请检查 url.insteadOf")
-        result = query("--exit-code", "--refs", REMOTE, "refs/heads/main")
+        result = query("--exit-code", "--refs", CODE_REMOTE, "refs/heads/main")
         if result.returncode:
             error = result.stderr.lower()
             if b"permission denied" in error:
@@ -145,13 +159,15 @@ def check_ssh():
             raise Problem("无法读取 main 分支，请检查 Git、网络、SSH 和仓库权限")
         require(re.fullmatch(rb"[0-9a-f]{40}\s+refs/heads/main", result.stdout.strip()),
                 "没有读到 main 分支的提交号")
-    return f"已通过 SSH 读取 {REMOTE} 的 main 分支"
+    return f"已通过 SSH 读取代码仓库 {CODE_REMOTE} 的 main 分支"
 
 
 class Repository:
     """Fetch only encrypted records, never check out or execute remote files."""
     def __init__(self, remote=REMOTE):
+        require(remote != CODE_REMOTE, "代码仓库不能用于保存任务状态")
         self.remote = remote
+        self.env = git_environment()
         self.tmp = tempfile.TemporaryDirectory()
         self.run("init", "--bare", "-q")
         try:
@@ -169,11 +185,8 @@ class Repository:
         self.tmp.cleanup()
 
     def run(self, *args, data=b""):
-        env = {k: v for k, v in os.environ.items() if k not in {
-            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"}}
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        result = subprocess.run(["git", *args], cwd=self.tmp.name, env=env, input=data,
-                                capture_output=True, timeout=150)
+        result = subprocess.run(["git", *args], cwd=self.tmp.name, env=self.env, input=data,
+                                capture_output=True, timeout=45)
         if result.returncode:
             if args[0] == "push":
                 raise Problem("发布被拒绝或回执不明。保留本地文件，先运行 auto 核对结果，不要直接重试。")

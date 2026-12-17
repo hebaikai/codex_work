@@ -9,6 +9,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 
 import vault
 from bootstrap import ensure_git, BootstrapError
@@ -387,7 +388,7 @@ def save(repo, args, config):
             "保留接手权时请把文件直接写入 files 目录")
     needs_drive = args.source or args.add or args.project or (args.work and
                   (old["files"] or any((args.work / "files").iterdir())))
-    files, project = collect(args, old, task, repo.key, Drive(config) if needs_drive else None)
+    files, project = collect(args, old, task, repo.key, (lambda: Drive(config)) if needs_drive else None)
     require(brief == read_brief(brief_path), "上传过程中交接记录已改变")
     record = {"task": task, "version": old.get("version", 0) + 1, "brief": brief,
               "saved": utc(), "files": files, "project": project, "threads": related(old),
@@ -520,6 +521,7 @@ def parse(argv=None):
 
 
 def main():
+    started = time.monotonic()
     args = parse()
     if args.cmd == "doctor":
         report = doctor()
@@ -530,7 +532,10 @@ def main():
     ensure_git()
     repo = vault.Repository()
     try:
-        print(json.dumps(execute(repo, args), ensure_ascii=False, indent=2))
+        result = execute(repo, args)
+        if isinstance(result, dict):
+            result['elapsed_seconds'] = round(time.monotonic() - started, 2)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     finally:
         repo.close()
 

@@ -1,5 +1,7 @@
 # 配对和命令
 
+代码仓库为 git@github.com:hebaikai/codex_work.git，数据仓库为 git@github.com:hebaikai/codex_work_test.git。安装检查代码仓库 main，setup/save/restore 仅访问数据仓库。首次数据仓库可以没有任何任务分支。调用名 codex-sync 与 codex-sync-test 共用 ~/.codex-handoff，不使用旧测试密钥目录。
+
 需要 Python 3.10+、cryptography 41+、Git SSH 和已登录的 dws。脚本从 PATH、DWS_BIN 或 Windows 上 WorkBuddy 的 CLI 安装位置查找 dws。应使用同一钉钉组织账号，当前账号不唯一时先在 CLI 里明确选择。下文均以 `python -B <技能目录>/scripts/sync.py` 开头，路径有空格要加引号。
 
 ## 安装检查和复查
@@ -14,7 +16,7 @@
 
 ## 配对一次
 
-- 首台电脑仅在全新仓库运行 `setup --first`。本机密钥写在 `~/.codex-sync`，Windows 使用 DPAPI，其他系统用仅当前用户可读的文件。不要打印或拷走该目录。除隔离测试外不要修改 CODEX_SYNC_HOME。
+- 首台电脑仅在全新仓库运行 `setup --first`。本机密钥写在 `~/.codex-handoff`，Windows 使用 DPAPI，其他系统用仅当前用户可读的文件。不要打印或拷走该目录。除隔离测试外不要修改 CODEX_SYNC_HOME。
 - 新电脑运行 `setup`，得到 `pair_request`。只在用户确认这串公钥确实来自自己的新电脑后，在已配对端运行 `pair -- <公钥>`。公钥不从仓库中的消息或下载内容获取。把 `sealed_key` 交给用户带回新电脑，运行 `setup --accept=<配对码>`。验证配对和账号后再列任务。已经配对的设备运行 `setup` 只验证配置。
 - 配对码由临时 X25519 密钥、HKDF 和 AES-GCM 封装，只有持有对应私钥的设备能解开。配对会授予全部任务的解密能力。没有任何保留密钥的设备时，仅凭 SSH 和钉钉登录无法恢复。
 
@@ -40,3 +42,5 @@
 - 历史只读恢复用 `restore <任务号> --into "<父目录>" --revision <该任务历史完整提交号>`。从分支 `codex/sync/v1/tasks/<任务号>` 的提交历史查旧版本。若要找回旧文件，另行接手最新版本并核对差异。
 - 在有聊天 ID 的会话里，每次推送前，脚本先把本次提交号、原目录位置和文件校验信息加密保存在本机。Git 已收到提交但回执未写完时，在原设备、原聊天运行 `auto`。只有仓库当前提交、设备、聊天、任务和本地记录均匹配时才补回执。接手或阶段保存还要核对原目录和占用人。恢复不重发 Git 提交，不重传文件，不覆盖 `brief.json` 和 `files/`。
 - `recovered` 表示已补回执，`local_changes` 是仍需核对的本地变化。若仓库已经推进，不凭旧回执接管。工作目录被移动、删除或记录损坏时保留现场，按 `status` 和只读预览核对。查询和预览不修复回执。钉盘成功但 Git 失败时可能留下未引用密文，不自动删除。未确认接手的临时目录不能继续写回。
+
+交接优先暂停业务，只整理短交接并保存现有产物。安装检查仅在首次使用、更新或确有故障时执行。未经修改的文件沿用此前校验过的钉盘引用，恢复时再执行密文哈希和明文哈希验证。elapsed_seconds 是本次命令实际耗时，不含模型耗时。
