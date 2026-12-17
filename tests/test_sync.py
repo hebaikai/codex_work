@@ -138,6 +138,79 @@ class SyncTests(unittest.TestCase):
             self.run_cmd("C", "setup", "--accept=" + token)
         self.run_cmd("B", "setup", "--accept=" + token)
 
+    def lose_ack(self, pc, *args):
+        repo = vault.Repository(self.origin)
+        self.addCleanup(repo.close)
+        run = repo.run
+
+        def offline(*cmd, **kwargs):
+            if cmd[0] == "ls-remote" and "--refs" not in cmd:
+                raise Problem("lost acknowledgement")
+            return run(*cmd, **kwargs)
+
+        with patch.object(repo, "run", offline), self.assertRaisesRegex(Problem, "lost acknowledgement"):
+            self.run_cmd(pc, *args, repo=repo)
+
+    def test_interrupted_restore_resumes_same_folder_without_upload(self):
+        self.pair()
+        task = self.run_cmd("A", "save", "--brief", self.brief, "--source", "test.csv=input")["task"]
+        self.lose_ack("B", "restore", task, "--into", self.root)
+        folder, = self.root.glob(task + "-*")
+        self.assertFalse((folder / "handoff.json").exists())
+        (folder / "files/test.csv").write_bytes(b"offline change")
+        before = self.run_cmd("B", "status", task)
+        self.assertIsNone(before["work"])
+        with patch.object(sync, "thread", return_value="another-chat"):
+            self.assertEqual(self.run_cmd("B")["action"], "busy")
+        with patch.object(sync, "Drive", side_effect=AssertionError("unexpected transfer")), \
+             patch.object(vault.Repository, "publish", side_effect=AssertionError("unexpected push")):
+            recovered = self.run_cmd("B")
+            self.assertEqual((recovered["action"], recovered["operation"]), ("recovered", "restore"))
+            self.assertEqual(recovered["head"], before["head"])
+            self.assertEqual(recovered["work"], str(folder))
+            self.assertIn("test.csv", recovered["local_changes"])
+            self.assertEqual((folder / "files/test.csv").read_bytes(), b"offline change")
+            self.assertEqual(self.run_cmd("B")["action"], "save_work")
+        final = self.run_cmd("B", "save", "--work", folder, "--expect-head", recovered["head"])
+        self.assertEqual(final["version"], 2)
+
+    def test_lost_save_and_keep_ack_do_not_duplicate_versions(self):
+        self.pair()
+        self.lose_ack("A", "save", "--brief", self.brief, "--source", "test.csv=input")
+        initial = self.run_cmd("A", "auto", "--local-progress")
+        self.assertEqual((initial["action"], initial["operation"]), ("recovered", "save"))
+        self.assertEqual(self.run_cmd("A")["action"], "already_saved")
+        task = initial["task"]
+        b = self.run_cmd("B", "restore", task, "--into", self.root)
+        self.lose_ack("B", "save", "--work", b["work"], "--keep")
+        repaired = self.run_cmd("B")
+        self.assertEqual((repaired["operation"], repaired["version"]), ("keep", 2))
+        self.assertEqual(self.run_cmd("B", "status", task)["work"], b["work"])
+        self.lose_ack("B", "save", "--work", b["work"], "--done")
+        done = self.run_cmd("B")
+        self.assertEqual((done["action"], done["status"], done["version"]), ("recovered", "done", 3))
+        self.assertEqual(self.run_cmd("B")["action"], "finished")
+        self.assertEqual(len(MockDrive.files), 2)
+        self.assertEqual(len(self.run_cmd("B", "list")), 1)
+
+    def test_interrupted_claim_cannot_revive_after_takeover(self):
+        self.pair()
+        task = self.run_cmd("A", "save", "--brief", self.brief)["task"]
+        self.lose_ack("B", "restore", task, "--into", self.root)
+        before = self.run_cmd("A", "status", task)
+        newer = self.run_cmd("A", "restore", task, "--into", self.root, "--take-over", before["head"])
+        plan = self.run_cmd("B")
+        self.assertEqual((plan["action"], plan["head"]), ("busy", newer["head"]))
+        self.assertFalse(sync.ticket_path(task).exists())
+
+    def test_local_failure_after_successful_push(self):
+        self.pair()
+        task = self.run_cmd("A", "save", "--brief", self.brief)["task"]
+        with patch.object(sync, "bind", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.run_cmd("B", "restore", task, "--into", self.root)
+        self.assertEqual(self.run_cmd("B")["action"], "recovered")
+        self.assertEqual(self.run_cmd("B")["action"], "save_work")
+
     def test_roundtrip(self):
         self.pair()
         home = self.root / "sessions"

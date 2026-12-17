@@ -176,7 +176,7 @@ class Repository:
                                 capture_output=True, timeout=150)
         if result.returncode:
             if args[0] == "push":
-                raise Problem("发布被拒绝或回执不明。先用 status 核对最新版本，保留本地文件，禁止强推。")
+                raise Problem("发布被拒绝或回执不明。保留本地文件，先运行 auto 核对结果，不要直接重试。")
             raise Problem(f"Git {args[0]} 失败，请检查 SSH、网络和分支权限")
         return result.stdout.strip() if args[0] != "cat-file" else result.stdout
 
@@ -213,7 +213,7 @@ class Repository:
         expected = [self.refs[name].encode(), ref.encode()] if name in self.refs else []
         require(current == expected, "仓库状态已变化，未发布。保留本地修改，请重新运行 auto")
 
-    def publish(self, name, value):
+    def publish(self, name, value, before_push=None):
         require(re.fullmatch(r"config|tasks/[0-9a-f]{16}", name), "分支标识错误")
         blob = self.run("hash-object", "-w", "--stdin",
                         data=seal(self.key, name, encode(value)))
@@ -223,6 +223,8 @@ class Repository:
         head = self.run("-c", "user.name=Codex Sync", "-c", "user.email=sync@localhost",
                         "commit-tree", tree, *parent, "-m", "checkpoint").decode()
         ref = PREFIX + name
+        if before_push:
+            before_push(head)
         # Only append a direct child. The exact lease also rejects deletion or rewind
         # between our earlier read and the push, including for a brand new ref.
         self.run("push", "--quiet", "--force-with-lease=" + ref + ":" + expected,

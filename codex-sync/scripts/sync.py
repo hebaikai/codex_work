@@ -95,8 +95,16 @@ def summary(record, head):
     return info
 
 
+def atomic_write(file, raw):
+    with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as tmp:
+        tmp.write(raw)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    Path(tmp.name).replace(file)
+
+
 def write_json(file, obj):
-    file.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write(file, json.dumps(obj, ensure_ascii=False, indent=2).encode())
 
 
 def ticket_path(task):
@@ -104,10 +112,7 @@ def ticket_path(task):
 
 
 def bind(work, result):
-    target = ticket_path(result["task"])
-    staging = target.with_suffix("." + secrets.token_hex(6))
-    write_json(staging, {"path": str(work.resolve()), "head": result["head"]})
-    staging.replace(target)
+    write_json(ticket_path(result["task"]), {"path": str(work.resolve()), "head": result["head"]})
 
 
 def active(record, head):
@@ -146,23 +151,89 @@ def baseline(repo, task):
     return None
 
 
-def remember(repo, result, record, work, brief, args=None):
-    # Only a successful claim or publication moves the local base. A preview never does.
-    if not thread():
-        return
-    path = base_path(result["task"])
+def make_base(record, work, brief, args):
     extra = {pair.partition("=")[0]: str(Path(pair.partition("=")[2]).absolute())
              for pair in args.add} if args else {}
     sources = {pair.partition("=")[0] for pair in args.source} if args else set()
     files = {name: meta["sha256"] for name, meta in record["files"].items() if name not in sources}
     # A newly generated patch can differ from the original file in the old work folder.
     repo_path = str(args.project.resolve()) if args and args.project else None
-    base = dict(head=result["head"], version=result["version"], work=str(work) if work else None,
+    return dict(version=record["version"], work=str(work) if work else None,
                 brief=str(brief.absolute()), brief_hash=digest(encode(record["brief"])),
                 files=files, extra=extra, project=repo_path, project_base=record["project"])
-    staging = path.with_suffix("." + secrets.token_hex(6))
-    staging.write_bytes(vault.seal(repo.key, path.name, encode(base)))
-    staging.replace(path)
+
+
+def pending_path(task, head):
+    # Separate attempts never overwrite one another, even if two processes race.
+    scope = digest(encode([thread(), task, head]))
+    return vault.HOME / ("pending-" + scope)
+
+
+def folder_identity(work):
+    require(work.is_dir() and work.resolve() == work, "接续目录已移动，请先核对本地文件")
+    st = work.stat()
+    return [st.st_dev, st.st_ino]
+
+
+def finish_local(repo, record, result, intent):
+    """Finalize a confirmed commit. Never rewrite the brief or the user's files."""
+    base = intent["base"]
+    if record["status"] == "working":
+        work = Path(base["work"])
+        require(folder_identity(work) == intent["folder_id"] and (work / "files").is_dir()
+                and (work / "brief.json").is_file(), "原接续目录已变化，请保留文件并先核对工作目录")
+        if intent["operation"] == "keep":
+            write_json(work / "sources.json", {"project": record["project"], "files": record["files"]})
+            write_json(work / "conversation.json", record["sessions"])
+        write_json(work / "handoff.json", dict(result, work=str(work), preview=False))
+        bind(work, result)
+    if thread():
+        path = base_path(record["task"])
+        atomic_write(path, vault.seal(repo.key, path.name, encode(base)))
+        pending_path(record["task"], result["head"]).unlink(missing_ok=True)
+
+
+def publish_task(repo, record, work, brief, args=None):
+    task = record["task"]
+    operation = "restore" if args is None else ("keep" if args.keep else "save")
+    intent = dict(operation=operation, device=machine(), base=make_base(record, work, brief, args))
+    if record["status"] == "working":
+        intent["folder_id"] = folder_identity(work)
+
+    def prepare(head):
+        intent["base"]["head"] = head
+        if thread():
+            previous = baseline(repo, task)
+            intent["previous"] = previous["head"] if previous else None
+            path = pending_path(task, head)
+            atomic_write(path, vault.seal(repo.key, path.name, encode(intent)))
+
+    head = repo.publish(branch(task), record, before_push=prepare)
+    result = summary(record, head)
+    finish_local(repo, record, result, intent)
+    return result
+
+
+def recover_local(repo, record, info):
+    path = pending_path(record["task"], info["head"])
+    if not thread() or not path.is_file():
+        return None
+    intent = json.loads(vault.unseal(repo.key, path.name, path.read_bytes()))
+    base = intent["base"]
+    current = baseline(repo, record["task"])
+    local_head = current["head"] if current else None
+    require(intent["device"] == machine() and base["head"] == info["head"]
+            and base["version"] == record["version"] and info["this_thread"]
+            and local_head in (intent["previous"], info["head"]),
+            "待核对的记录与当前设备或任务不符，请先核查")
+    if record["status"] == "working":
+        require(info["this_device"] and record.get("claimed_thread") == thread(),
+                "任务接手人已变化，不能恢复接手凭据")
+    # A freshly fetched snapshot may have advanced while we were reading it.
+    repo.check_current(branch(record["task"]))
+    finish_local(repo, record, info, intent)
+    return dict(info, action="recovered", operation=intent["operation"],
+                work=base["work"], local_changes=local_changes(base))
 
 
 def local_changes(base):
@@ -214,7 +285,7 @@ def compare(repo, record, head):
 
 
 def auto(repo, args):
-    """Decide without taking a lease or writing any task data."""
+    """Read the remote, repair confirmed local receipts, and decide without claiming."""
     if args.task:
         names = [branch(args.task)]
     else:
@@ -228,7 +299,8 @@ def auto(repo, args):
                   (thread() in r["threads"] or base_path(r["task"]).is_file())]
         if args.local_progress and not linked:
             return {"action": "save_new" if thread() else "identify"}
-        names = [name for name in (linked or names) if records[name]["status"] != "done"]
+        names = [name for name in (linked or names) if records[name]["status"] != "done"
+                 or (name in linked and pending_path(records[name]["task"], repo.refs[name]).is_file())]
         if not names and len(linked) == 1:
             names = linked
         if not names:
@@ -241,6 +313,9 @@ def auto(repo, args):
     record = records[name]
     head = repo.refs[name]
     info = summary(record, head)
+    recovered = recover_local(repo, record, info)
+    if recovered:
+        return recovered
     info.update(compare(repo, record, head))
     dirty = args.local_progress or info["local_changes"]
     if info["relation"] == "diverged":
@@ -319,14 +394,7 @@ def save(repo, args, config):
               "claimed_thread": thread() if args.keep else None,
               "sessions": sessions, "owner": machine() if args.keep else None,
               "status": "working" if args.keep else ("done" if args.done else "ready")}
-    result = summary(record, repo.publish(name, record))
-    remember(repo, result, record, args.work, brief_path, args)
-    if args.keep:
-        bind(args.work, result)
-        write_json(args.work / "sources.json", {"project": project, "files": files})
-        write_json(args.work / "conversation.json", sessions)
-        write_json(args.work / "handoff.json", dict(result, work=str(args.work), preview=False))
-    return result
+    return publish_task(repo, record, args.work, brief_path, args)
 
 
 def restore(repo, args, config):
@@ -374,13 +442,11 @@ def restore(repo, args, config):
     if not preview:
         record.update(owner=machine(), status="working", claimed=utc(), threads=related(record),
                       claimed_thread=thread())
-        head = repo.publish(name, record)
+        result = publish_task(repo, record, work, work / "brief.json")
+        return dict(result, work=str(work), preview=False)
     result = summary(record, args.revision or head)
-    result.update(work=str(work), preview=bool(preview))
+    result.update(work=str(work), preview=True)
     write_json(work / "handoff.json", result)
-    if not preview:
-        remember(repo, result, record, work, work / "brief.json")
-        bind(work, result)
     return result
 
 
