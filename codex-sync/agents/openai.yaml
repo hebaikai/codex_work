@@ -1,0 +1,4 @@
+interface:
+  display_name: "跨电脑接续任务"
+  short_description: "用 Git 和钉盘保存聊天进度与任务文件，在多台电脑间接着做"
+  default_prompt: "用 $codex-sync 查看未完成的任务，接着上次的进度继续。"

@@ -1,0 +1,180 @@
+"""Local keys, device pairing, and an independent fast-forward Git ref per task."""
+import base64
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+REMOTE = "git@github.com:hebaikai/codex_work.git"
+PREFIX = "refs/heads/codex/sync/v1/"
+HOME = Path(os.environ.get("CODEX_SYNC_HOME", Path.home() / ".codex-sync")).resolve()
+
+
+class Problem(Exception):
+    pass
+
+
+def require(ok, why):
+    if not ok:
+        raise Problem(why)
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def seal(key, label, raw):
+    nonce = secrets.token_bytes(12)
+    return nonce + AESGCM(key).encrypt(nonce, raw, ("codex-sync/1/" + label).encode())
+
+
+def unseal(key, label, blob):
+    require(len(blob) >= 28, "密文不完整")
+    try:
+        return AESGCM(key).decrypt(blob[:12], blob[12:], ("codex-sync/1/" + label).encode())
+    except InvalidTag:
+        raise Problem("解密校验失败。检查配对码、设备密钥和远端数据。") from None
+
+
+def protect(raw, decrypt=False):
+    if os.name != "nt":
+        return raw
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("ptr", ctypes.c_void_p)]
+
+    buffer = ctypes.create_string_buffer(raw)
+    src, dst = Blob(len(raw), ctypes.addressof(buffer)), Blob()
+    api = ctypes.windll.crypt32
+    fn = api.CryptUnprotectData if decrypt else api.CryptProtectData
+    require(fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(dst)),
+            "当前 Windows 用户无法访问本机密钥")
+    try:
+        return ctypes.string_at(dst.ptr, dst.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.ptr))
+
+
+def store(name, raw):
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    encrypted = protect(raw)
+    with os.fdopen(os.open(HOME / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(encrypted)
+
+
+def local(name):
+    path = HOME / name
+    require(path.is_file(), "本机尚未配对，请运行 setup")
+    return protect(path.read_bytes(), True)
+
+
+def code(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def parse(text, length):
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", text), "配对码格式错误")
+    raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    require(len(raw) == length and code(raw) == text, "配对码长度或内容错误")
+    return raw
+
+
+def device():
+    if not (HOME / "device").exists():
+        store("device", X25519PrivateKey.generate().private_bytes_raw())
+    return X25519PrivateKey.from_private_bytes(local("device"))
+
+
+def public(key):
+    return key.public_key().public_bytes_raw()
+
+
+def exchange(private, other):
+    shared = private.exchange(X25519PublicKey.from_public_bytes(other))
+    return HKDF(hashes.SHA256(), 32, salt=None, info=b"codex-sync/1/pairing").derive(shared)
+
+
+def wrap(master, receiver):
+    ephemeral = X25519PrivateKey.generate()
+    return code(public(ephemeral) + seal(exchange(ephemeral, parse(receiver, 32)), receiver, master))
+
+
+def unwrap(ticket):
+    raw = parse(ticket, 92)
+    key = device()
+    return unseal(exchange(key, raw[:32]), code(public(key)), raw[32:])
+
+
+class Repository:
+    """Fetch only encrypted records, never check out or execute remote files."""
+    def __init__(self, remote=REMOTE):
+        self.remote = remote
+        self.tmp = tempfile.TemporaryDirectory()
+        self.run("init", "--bare", "-q")
+        try:
+            self.run("fetch", "--quiet", "--no-tags", "--depth=1", remote,
+                     PREFIX + "*:refs/heads/local/*")
+        except Problem:
+            if self.run("ls-remote", remote, PREFIX + "*"):
+                raise
+        rows = self.run("for-each-ref", "--format=%(refname:strip=3) %(objectname)",
+                        "refs/heads/local/").decode().splitlines()
+        self.refs = dict(row.split() for row in rows)
+        self.key = None
+
+    def close(self):
+        self.tmp.cleanup()
+
+    def run(self, *args, data=b""):
+        env = {k: v for k, v in os.environ.items() if k not in {
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"}}
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        result = subprocess.run(["git", *args], cwd=self.tmp.name, env=env, input=data,
+                                capture_output=True, timeout=150)
+        if result.returncode:
+            if args[0] == "push":
+                raise Problem("发布被拒绝或回执不明。先用 status 核对最新版本，保留本地文件，禁止强推。")
+            raise Problem(f"Git {args[0]} 失败，请检查 SSH、网络和分支权限")
+        return result.stdout.strip() if args[0] != "cat-file" else result.stdout
+
+    def read(self, name, revision=None):
+        require(name in self.refs, "未找到任务或仓库尚未初始化")
+        head = self.refs[name]
+        if revision and revision != head:
+            require(re.fullmatch("[0-9a-f]{40}", revision), "历史版本需要完整提交号")
+            self.run("fetch", "--quiet", "--no-tags", "--unshallow", self.remote, PREFIX + name)
+            self.run("merge-base", "--is-ancestor", revision, head)
+            head = revision
+        blob = self.run("cat-file", "blob", head + ":snapshot")
+        return json.loads(unseal(self.key, name, blob))
+
+    def publish(self, name, value):
+        require(re.fullmatch(r"config|tasks/[0-9a-f]{16}", name), "分支标识错误")
+        blob = self.run("hash-object", "-w", "--stdin",
+                        data=seal(self.key, name, encode(value)))
+        tree = self.run("mktree", data=b"100644 blob " + blob + b"\tsnapshot\n").decode()
+        parent = ["-p", self.refs[name]] if name in self.refs else []
+        head = self.run("-c", "user.name=Codex Sync", "-c", "user.email=sync@localhost",
+                        "commit-tree", tree, *parent, "-m", "checkpoint").decode()
+        ref = PREFIX + name
+        # The fetched parent is part of the new commit. A concurrent sibling cannot fast-forward.
+        self.run("push", "--quiet", self.remote, head + ":" + ref)
+        require(self.run("ls-remote", self.remote, ref).split()[:1] == [head.encode()],
+                "远端版本已变动，请先用 status 核对结果")
+        self.refs[name] = head
+        return head

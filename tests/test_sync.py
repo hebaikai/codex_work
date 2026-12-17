@@ -1,0 +1,190 @@
+"""Exercise real Git ref races and separate machine keys with an isolated in-memory Drive."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "codex-sync" / "scripts"))
+import contents
+import sync
+import vault
+from vault import Problem
+
+
+class MockDrive:
+    files = {}
+    broken = False
+
+    def __init__(self, config=None):
+        pass
+
+    def configure(self):
+        return dict(schema=1, folder="personal", account="test")
+
+    def download(self, node):
+        return self.files[node]
+
+    def upload(self, data):
+        if self.broken:
+            raise Problem("upload failed")
+        node = "node" + str(len(self.files))
+        self.files[node] = data
+        return node
+
+
+class SyncTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.origin = (self.root / "remote.git").as_posix()
+        subprocess.check_call(["git", "init", "--bare", "-q", self.origin])
+        for mocked in [patch.object(sync, "Drive", MockDrive), patch.object(vault, "HOME", self.root / "A"),
+                       patch.object(contents, "HOME", self.root / "private")]:
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        for key, value in {"CODEX_HOME": str(self.root), "CODEX_THREAD_ID": "a"*36}.items():
+            if key in os.environ:
+                self.addCleanup(os.environ.__setitem__, key, os.environ[key])
+            else:
+                self.addCleanup(os.environ.pop, key, None)
+            os.environ[key] = value
+        MockDrive.files = {"input": b"business-source"}
+        MockDrive.broken = False
+        self.brief = self.root / "brief.json"
+        sync.write_json(self.brief, dict(title="出库核对", goal="按店铺核对", last_request="补齐", done="表头", next="汇总"))
+
+    def run_cmd(self, pc, *args, repo=None):
+        vault.HOME = self.root / pc
+        os.environ["CODEX_THREAD_ID"] = pc.lower()*36
+        cli = sync.parse([str(x) for x in args])
+        if repo:
+            return sync.execute(repo, cli)
+        r = vault.Repository(self.origin)
+        try:
+            return sync.execute(r, cli)
+        finally:
+            r.close()
+
+    def pair(self):
+        self.run_cmd("A", "setup", "--first")
+        pub = self.run_cmd("B", "setup")["pair_request"]
+        token = self.run_cmd("A", "pair", pub)["sealed_key"]
+        with self.assertRaises(Problem):
+            self.run_cmd("C", "setup", "--accept", token)
+        self.run_cmd("B", "setup", "--accept", token)
+
+    def test_roundtrip(self):
+        self.pair()
+        home = self.root / "sessions"
+        home.mkdir()
+        log = home / ("rollout-"+"a"*36+".jsonl")
+        with log.open("wb") as f:
+            for role in ("user", "developer", "assistant"):
+                value = dict(type="response_item", payload=dict(type="message", role=role,
+                             content=[dict(type="input_text", text=role)]))
+                f.write(vault.encode(value)+b"\n")
+            f.write(b'{"type":')
+        report = self.root / "one"
+        report.write_bytes(b"customer-file-A")
+        initial = self.run_cmd("A", "save", "--brief", self.brief, "--chat", "--source",
+                               "source/input.xlsx=input", "--add", f"report={report}")
+        task = initial["task"]
+        self.assertEqual(initial["version"], 1)
+        self.assertTrue(self.run_cmd("A", "list")[0]["this_thread"])
+        self.assertFalse(self.run_cmd("B", "list")[0]["this_thread"])
+        self.assertNotIn(b"customer-file-A", b"".join(MockDrive.files.values()))
+        b = Path(self.run_cmd("B", "restore", task, "--into", self.root)["work"])
+        self.assertTrue(self.run_cmd("B", "status", task)["this_thread"])
+        self.assertEqual((b / "files/source/input.xlsx").read_bytes(), b"business-source")
+        self.assertNotIn("developer", (b / "conversation.json").read_text(encoding="utf-8"))
+        with self.assertRaises(Problem):
+            self.run_cmd("A", "restore", task, "--into", self.root)
+        (b / "files/report").write_bytes(b"customer-file-B")
+        (b / "files/用量.csv").write_bytes(b"extra")
+        MockDrive.broken = True
+        with self.assertRaisesRegex(Problem, "upload failed"):
+            self.run_cmd("B", "save", "--work", b)
+        self.assertEqual(self.run_cmd("B", "status", task)["work"], str(b))
+        MockDrive.broken = False
+        self.run_cmd("B", "save", "--work", b, "--keep")
+        self.assertEqual(self.run_cmd("B", "save", "--work", b)["version"], 3)
+        with self.assertRaises(Problem):
+            self.run_cmd("B", "save", "--work", b)
+        new_node = json.loads((b / "sources.json").read_bytes())["files"]["source/input.xlsx"]["node"]
+        saved = MockDrive.files[new_node]
+        MockDrive.files[new_node] = b"corrupt"
+        with self.assertRaisesRegex(Problem, "校验失败"):
+            self.run_cmd("A", "restore", task, "--into", self.root)
+        self.assertEqual(self.run_cmd("A", "status", task)["status"], "ready")
+        MockDrive.files[new_node] = saved
+        a = Path(self.run_cmd("A", "restore", task, "--into", self.root)["work"])
+        self.assertEqual((a / "files/report").read_bytes(), b"customer-file-B")
+        self.assertTrue((a / "files/用量.csv").exists())
+        self.assertEqual(report.read_bytes(), b"customer-file-A")
+        final = self.run_cmd("A", "save", "--work", a, "--done")
+        self.assertEqual(final["status"], "done")
+        self.assertEqual(final["version"], 4)
+        prev = self.run_cmd("A", "restore", task, "--into", self.root, "--revision", initial["head"])
+        self.assertEqual((Path(prev["work"]) / "files/report").read_bytes(), report.read_bytes())
+        self.assertEqual(self.run_cmd("B", "status", task)["head"], final["head"])
+
+    def test_race(self):
+        self.pair()
+        job = self.run_cmd("A", "save", "--brief", self.brief)["task"]
+        other = self.run_cmd("A", "save", "--brief", self.brief)["task"]
+        a = vault.Repository(self.origin)
+        b = vault.Repository(self.origin)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        ours = self.run_cmd("A", "restore", job, "--into", self.root, repo=a)
+        with self.assertRaisesRegex(Problem, "发布被拒绝"):
+            self.run_cmd("B", "restore", job, "--into", self.root, repo=b)
+        self.run_cmd("B", "restore", other, "--into", self.root, repo=b)
+        self.run_cmd("B", "restore", job, "--into", self.root, "--take-over", ours["head"])
+        with self.assertRaisesRegex(Problem, "过期"):
+            self.run_cmd("A", "save", "--work", ours["work"])
+
+    def test_project(self):
+        project = self.root / "repo"
+        def git(*args):
+            subprocess.check_call(["git", "-C", str(project), *args])
+        project.mkdir()
+        git("init", "-q")
+        file = project / "report.csv"
+        file.write_bytes(b"original\n")
+        git("add", "report.csv")
+        git("-c", "user.email=tmp@localhost", "-c", "user.name=Demo", "commit", "-qm", "base")
+        file.write_bytes(b"modified\n")
+        info, data = contents.project(project)
+        self.assertIn(b"+modified", data)
+        self.assertEqual(len(info["base"]), 40)
+        args = sync.parse(["save", "--add", "changes.patch=file", "--project", str(project)])
+        with self.assertRaisesRegex(Problem, "占用"):
+            contents.collect(args, {}, "a"*16, os.urandom(32), MockDrive())
+
+    def test_safety(self):
+        credentials = self.root / ".ssh" / "unusual"
+        credentials.parent.mkdir()
+        credentials.write_bytes(b"dummy")
+        with self.assertRaises(Problem):
+            contents.stable(credentials)
+        for bad in ["../file", "C:/t", "file:x", "A/../B", "a\\b", ".env.test", ".git/config", "nul.txt"]:
+            with self.assertRaises(Problem):
+                contents.name_ok(bad)
+        with self.assertRaises(Problem):
+            contents.validate_names(["A", "a"])
+        with self.assertRaises(Problem):
+            contents.inspect(b"-----BEGIN OPENSSH PRIVATE KEY-----")
+        key = os.urandom(32)
+        data = vault.seal(key, "A", b"dummy")
+        with self.assertRaises(Problem):
+            vault.unseal(key, "B", data)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
