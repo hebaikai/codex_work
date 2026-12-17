@@ -40,6 +40,30 @@ def branch(task):
     return "tasks/" + task
 
 
+def doctor():
+    """Check both services independently, even before this device has a pairing key."""
+    report = {}
+    for name, probe, missing in [
+        ("ssh", vault.check_ssh, "找不到 Git，请检查 Git 安装和 PATH"),
+        ("dws", lambda: Drive().check_read(), "找不到 dws，请检查钉钉 CLI 安装和 DWS_BIN"),
+    ]:
+        try:
+            report[name] = {"ok": True, "message": probe()}
+            continue
+        except Problem as err:
+            reason = str(err)
+        except FileNotFoundError:
+            reason = missing
+        except subprocess.TimeoutExpired:
+            reason = "检查超时，请检查网络和本机认证状态"
+        except OSError:
+            reason = "无法启动命令，请检查执行权限和安装位置"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            reason = "命令返回格式异常，请检查客户端版本"
+        report[name] = {"ok": False, "message": reason}
+    return report
+
+
 def setup(repo, args):
     exists = (vault.HOME / "master").exists()
     receiver = code(public(device()))
@@ -252,6 +276,7 @@ def execute(repo, args):
 def parse(argv=None):
     cli = argparse.ArgumentParser(description="跨电脑保存和接续 Codex 任务")
     commands = cli.add_subparsers(dest="cmd")
+    commands.add_parser("doctor", help="只读检查 Git SSH 和钉盘，无需配对")
     choose = commands.add_parser("auto", help="根据当前聊天和云端状态判断下一步")
     choose.add_argument("--local-progress", action="store_true")
     choose.add_argument("--task")
@@ -286,6 +311,12 @@ def parse(argv=None):
 
 def main():
     args = parse()
+    if args.cmd == "doctor":
+        report = doctor()
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if not all(item["ok"] for item in report.values()):
+            sys.exit(1)
+        return
     repo = vault.Repository()
     try:
         print(json.dumps(execute(repo, args), ensure_ascii=False, indent=2))

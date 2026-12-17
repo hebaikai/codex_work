@@ -35,7 +35,9 @@ def executable():
     if os.environ.get("DWS_BIN"):
         return os.environ["DWS_BIN"]
     suffix = Path("node_modules/dingtalk-workspace-cli/vendor/dws.exe")
+    launcher = shutil.which("dws") if os.name == "nt" else None
     for candidate in (shutil.which("dws.exe" if os.name == "nt" else "dws"),
+                      Path(launcher).parent / suffix if launcher else None,
                       Path.home() / ".workbuddy/binaries/node/cli-connector-packages" / suffix):
         if candidate and Path(candidate).is_file():
             return str(candidate)
@@ -59,15 +61,16 @@ class Drive:
         cmd = [self.exe, *args, "--format", "json"]
         if self.profile:
             cmd += ["--profile", self.profile]
-        result = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=600)
+        transfer = args[0] == "drive" and args[1] in ("+upload", "+download")
+        result = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=600 if transfer else 60)
         if result.returncode:
             try:
                 error = json.loads(result.stderr)["error"]
                 category = error.get("category", "unknown")
             except (ValueError, KeyError, TypeError):
                 category = "unknown"
-            raise Problem(f"dws {args[0]} {args[1]} 失败 ({category})，检查登录、组织或权限。"
-                          "若写入结果未知，先查钉盘再重试。")
+            hint = "若写入结果未知，先查钉盘再重试。" if args[1] in ("+upload", "+create-folder") else ""
+            raise Problem(f"dws {args[0]} {args[1]} 失败 ({category})，检查登录、组织或权限。{hint}")
         data = json.loads(result.stdout)
         if args[0] == "drive":
             require(data.get("ok") is True and data.get("outcome") == "success"
@@ -77,10 +80,21 @@ class Drive:
         require(data.get("success") is True, f"dws {args[0]} {args[1]} 未成功")
         return data
 
-    def configure(self):
+    def personal_root(self):
         spaces = self.call("wiki", "space", "list", "--type", "mySpace")["result"]["items"]
         require(len(spaces) == 1, "找不到唯一的「我的文件」空间")
         root = spaces[0]["rootFolderId"]
+        require(root, "钉盘未返回「我的文件」根目录")
+        return root
+
+    def check_read(self):
+        # Only sample the first page. An empty personal drive is valid.
+        page = self.call("drive", "+list", "--folder", self.personal_root(), "--limit", "1")
+        require(isinstance(page.get("files"), list), "未读到有效的钉盘文件列表")
+        return "已通过 dws 读取当前账号的钉盘「我的文件」"
+
+    def configure(self):
+        root = self.personal_root()
         listing = self.call("drive", "+list", "--folder", root, "--page-all",
                             "--max-pages", "20", "--max-items", "500")
         require(listing.get("hasMore") is False and listing.get("complete") is not False,

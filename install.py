@@ -1,6 +1,8 @@
-"""Install or update the skill only. Never copy task data or Git metadata."""
+"""Install the skill, then verify read access without requiring pairing."""
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -31,9 +33,18 @@ def install():
             tmp.write((source / name).read_bytes())
         Path(tmp.name).replace(target)
     (dest / ".codex-sync-installed").touch()
-    print(f"已安装到 {dest}")
-    print("配对或检查本机状态请运行")
-    print(f'python -B "{dest / "scripts" / "sync.py"}" setup')
+    print(f"已安装到 {dest}，正在检查 Git SSH 和钉盘读取权限。", flush=True)
+    script = dest / "scripts" / "sync.py"
+    check = subprocess.run([sys.executable, "-B", str(script), "doctor"], stdout=subprocess.PIPE)
+    if check.stdout:
+        report = json.loads(check.stdout)
+        for service, label in (("ssh", "Git SSH"), ("dws", "钉钉 CLI")):
+            item = report[service]
+            status = "通过" if item["ok"] else "失败"
+            print(f"[{status}] {label}  {item['message']}", flush=True)
+    if check.returncode or not check.stdout:
+        sys.exit(f'技能文件已保留。解决上述问题后运行 python -B "{script}" doctor 复查。')
+    print(f'新设备可运行 python -B "{script}" setup 配对。已配对的设备可以直接使用 $codex-sync。')
 
 
 if __name__ == "__main__":

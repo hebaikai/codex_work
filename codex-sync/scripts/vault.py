@@ -120,6 +120,34 @@ def unwrap(ticket):
     return unseal(exchange(key, raw[:32]), code(public(key)), raw[32:])
 
 
+def check_ssh():
+    # Use the same Git SSH configuration as fetch. Don't report HTTPS rewrites as SSH.
+    with tempfile.TemporaryDirectory() as folder:
+        def query(*args):
+            return subprocess.run(["git", "ls-remote", *args], cwd=folder,
+                                  env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=40)
+
+        url = query("--get-url", REMOTE)
+        require(url.returncode == 0, "Git 无法解析仓库地址")
+        effective = url.stdout.strip()
+        require(effective.startswith(b"ssh://") or re.fullmatch(rb"git@[^/:\s]+:.+", effective),
+                "Git 将仓库地址改写为非 SSH 地址，请检查 url.insteadOf")
+        result = query("--exit-code", "--refs", REMOTE, "refs/heads/main")
+        if result.returncode:
+            error = result.stderr.lower()
+            if b"permission denied" in error:
+                raise Problem("SSH 认证失败，请检查本机密钥及 GitHub 账号")
+            if b"host key verification failed" in error:
+                raise Problem("SSH 主机身份验证失败，请核对 GitHub 主机指纹")
+            if b"repository not found" in error:
+                raise Problem("找不到仓库或当前 GitHub 账号没有读取权限")
+            raise Problem("无法读取 main 分支，请检查 Git、网络、SSH 和仓库权限")
+        require(re.fullmatch(rb"[0-9a-f]{40}\s+refs/heads/main", result.stdout.strip()),
+                "没有读到 main 分支的提交号")
+    return f"已通过 SSH 读取 {REMOTE} 的 main 分支"
+
+
 class Repository:
     """Fetch only encrypted records, never check out or execute remote files."""
     def __init__(self, remote=REMOTE):

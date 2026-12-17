@@ -19,8 +19,11 @@ git clone --single-branch --branch main git@github.com:hebaikai/codex_work.git
 Set-Location codex_work
 python -m pip install -r requirements.txt
 python install.py
-python -B codex-sync/scripts/sync.py setup
 ```
+
+每次安装或更新都会先通过 SSH 读取默认仓库 `git@github.com:hebaikai/codex_work.git` 的 main 分支，再用 dws 读取当前账号的钉盘「我的文件」。两项分别报告结果。检查不要求设备已配对，不创建任务或文件夹，也不测试写权限。
+
+任一项失败时，安装程序保留技能文件并返回非零退出码。处理提示中的问题后，用 `python -B codex-sync/scripts/sync.py doctor` 复查。两项都通过后，新设备运行 `python -B codex-sync/scripts/sync.py setup` 进行首次配对。已配对设备可以直接发 `$codex-sync`。
 
 1. 第二台电脑显示 `pair_request`。把这段公钥拿给已配对的电脑，核对来源和完整内容后说「$codex-sync 给我的新电脑配对，公钥是……」。
 2. 已配对电脑运行 `python -B codex-sync/scripts/sync.py pair -- <公钥>`，把返回的 `sealed_key` 给第二台电脑。

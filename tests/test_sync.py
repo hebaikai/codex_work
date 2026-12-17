@@ -10,9 +10,69 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "codex-sync" / "scripts"))
 import contents
+import drive
 import sync
 import vault
 from vault import Problem
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.responses = [
+            (0, vault.REMOTE.encode()),
+            (0, b"a"*40 + b"\trefs/heads/main\n"),
+            (0, {"success": True, "profiles": [{"isOrgCurrent": True, "profile": "org:user"}]}),
+            (0, {"success": True, "result": {"items": [{"rootFolderId": "root"}]}}),
+            (0, {"ok": True, "outcome": "success", "data": {"files": [], "hasMore": False}}),
+        ]
+
+    def run_check(self):
+        def call(cmd, **kwargs):
+            self.calls.append(cmd)
+            status, payload = self.responses.pop(0)
+            stdout = payload if isinstance(payload, bytes) else vault.encode(payload)
+            return subprocess.CompletedProcess(cmd, status, stdout, b"permission denied (private data)")
+        with patch.object(drive, "executable", return_value="dws"), patch.object(subprocess, "run", call):
+            return sync.doctor()
+
+    def test_unpaired_read_only(self):
+        report = self.run_check()
+        self.assertTrue(report["ssh"]["ok"] and report["dws"]["ok"])
+        self.assertEqual([cmd[:2] for cmd in self.calls], [
+            ["git", "ls-remote"], ["git", "ls-remote"], ["dws", "profile"],
+            ["dws", "wiki"], ["dws", "drive"]])
+        self.assertEqual(self.calls[1][-2:], [vault.REMOTE, "refs/heads/main"])
+        self.assertEqual(self.calls[-1][2:5], ["+list", "--folder", "root"])
+        self.assertEqual(self.calls[-1][-2:], ["--profile", "org:user"])
+
+    def test_ssh_denied_still_checks_drive(self):
+        self.responses[1] = (128, b"")
+        report = self.run_check()
+        self.assertFalse(report["ssh"]["ok"])
+        self.assertTrue(report["dws"]["ok"])
+        self.assertNotIn("private data", str(report))
+
+    def test_url_rewrite_and_missing_cli(self):
+        self.responses[0] = (0, b"https://example.org/repo.git")
+        with patch.object(drive, "executable", side_effect=FileNotFoundError):
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, self.responses[0][1], b"")):
+                report = sync.doctor()
+        self.assertIn("非 SSH", report["ssh"]["message"])
+        self.assertIn("找不到 dws", report["dws"]["message"])
+
+    def test_drive_must_return_file_list(self):
+        self.responses[-1] = (0, {"ok": True, "outcome": "success", "data": {}})
+        report = self.run_check()
+        self.assertTrue(report["ssh"]["ok"])
+        self.assertFalse(report["dws"]["ok"])
+
+    def test_no_current_profile(self):
+        self.responses[2] = (0, {"success": True, "profiles": []})
+        report = self.run_check()
+        self.assertFalse(report["dws"]["ok"])
+        self.assertEqual(len(self.calls), 3)
 
 
 class MockDrive:

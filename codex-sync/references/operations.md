@@ -2,6 +2,13 @@
 
 需要 Python 3.10+、cryptography 41+、Git SSH 和已登录的 dws。脚本从 PATH、DWS_BIN 或 Windows 上 WorkBuddy 的 CLI 安装位置查找 dws。应使用同一钉钉组织账号，当前账号不唯一时先在 CLI 里明确选择。下文均以 `python -B <技能目录>/scripts/sync.py` 开头，路径有空格要加引号。
 
+## 安装检查和复查
+
+`install.py` 会运行已安装版本的 `doctor`，也可单独运行此命令。它无需配对，返回 `ssh` 和 `dws` 两项的 `ok` 和 `message`。任何一项失败都返回非零退出码，仍须查看两项结果。
+
+- SSH 读取默认仓库的 main 分支。若提示 Git 改写地址，核对本机 Git 的 `url.insteadOf` 配置。若认证失败，检查本机 SSH 密钥和 GitHub 仓库授权。不要跳过主机身份验证。
+- dws 选定唯一的当前组织账号后，实际读取个人钉盘根目录的第一页。空目录也可以通过。找不到 CLI 时检查 PATH 或 DWS_BIN，无法读取时核对登录和组织。检查不输出文件名或登录凭据。首次配对还会核对该账号是否与首台电脑一致。
+
 ## 配对一次
 
 - 首台电脑仅在全新仓库运行 `setup --first`。本机密钥写在 `~/.codex-sync`，Windows 使用 DPAPI，其他系统用仅当前用户可读的文件。不要打印或拷走该目录。除隔离测试外不要修改 CODEX_SYNC_HOME。
