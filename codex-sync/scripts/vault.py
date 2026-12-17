@@ -191,17 +191,26 @@ class Repository:
         blob = self.run("cat-file", "blob", head + ":snapshot")
         return json.loads(unseal(self.key, name, blob))
 
+    def check_current(self, name):
+        ref = PREFIX + name
+        current = self.run("ls-remote", "--refs", self.remote, ref).split()
+        expected = [self.refs[name].encode(), ref.encode()] if name in self.refs else []
+        require(current == expected, "仓库状态已变化，未发布。保留本地修改，请重新运行 auto")
+
     def publish(self, name, value):
         require(re.fullmatch(r"config|tasks/[0-9a-f]{16}", name), "分支标识错误")
         blob = self.run("hash-object", "-w", "--stdin",
                         data=seal(self.key, name, encode(value)))
         tree = self.run("mktree", data=b"100644 blob " + blob + b"\tsnapshot\n").decode()
-        parent = ["-p", self.refs[name]] if name in self.refs else []
+        expected = self.refs.get(name, "")
+        parent = ["-p", expected] if expected else []
         head = self.run("-c", "user.name=Codex Sync", "-c", "user.email=sync@localhost",
                         "commit-tree", tree, *parent, "-m", "checkpoint").decode()
         ref = PREFIX + name
-        # The fetched parent is part of the new commit. A concurrent sibling cannot fast-forward.
-        self.run("push", "--quiet", self.remote, head + ":" + ref)
+        # Only append a direct child. The exact lease also rejects deletion or rewind
+        # between our earlier read and the push, including for a brand new ref.
+        self.run("push", "--quiet", "--force-with-lease=" + ref + ":" + expected,
+                 self.remote, head + ":" + ref)
         require(self.run("ls-remote", self.remote, ref).split()[:1] == [head.encode()],
                 "远端版本已变动，请先用 status 核对结果")
         self.refs[name] = head

@@ -12,7 +12,7 @@ import tempfile
 
 import vault
 from vault import Problem, code, device, digest, encode, public, require
-from contents import collect, read_brief, receive, transcript, validate_names
+from contents import collect, inventory, project, read_brief, receive, stable, transcript, validate_names
 from drive import Drive
 
 
@@ -114,9 +114,101 @@ def active(record, head):
     ticket = ticket_path(record["task"])
     if ticket.is_file() and record["status"] == "working" and record["owner"] == machine():
         data = json.loads(ticket.read_bytes())
-        if data["head"] == head:
-            return data["path"]
+        if data["head"] != head or record.get("claimed_thread") not in (None, "", thread()):
+            return None
+        path = Path(data["path"])
+        receipt = path / "handoff.json"
+        if receipt.is_file():
+            meta = json.loads(receipt.read_bytes())
+            if (not meta.get("preview") and meta.get("head") == head
+                    and all(meta.get(k) == record[k] for k in ("task", "version", "status", "owner"))):
+                return str(path)
     return None
+
+
+def base_path(task):
+    branch(task)
+    return vault.HOME / ("base-" + digest(thread().encode()) + "-" + task)
+
+
+def missing_tasks(repo):
+    if not thread():
+        return []
+    prefix = "base-" + digest(thread().encode()) + "-"
+    ids = (p.name[len(prefix):] for p in vault.HOME.glob(prefix + "*"))
+    return [task for task in ids if re.fullmatch("[0-9a-f]{16}", task) and branch(task) not in repo.refs]
+
+
+def baseline(repo, task):
+    path = base_path(task)
+    if thread() and path.is_file():
+        return json.loads(vault.unseal(repo.key, path.name, path.read_bytes()))
+    return None
+
+
+def remember(repo, result, record, work, brief, args=None):
+    # Only a successful claim or publication moves the local base. A preview never does.
+    if not thread():
+        return
+    path = base_path(result["task"])
+    extra = {pair.partition("=")[0]: str(Path(pair.partition("=")[2]).absolute())
+             for pair in args.add} if args else {}
+    sources = {pair.partition("=")[0] for pair in args.source} if args else set()
+    files = {name: meta["sha256"] for name, meta in record["files"].items() if name not in sources}
+    # A newly generated patch can differ from the original file in the old work folder.
+    repo_path = str(args.project.resolve()) if args and args.project else None
+    base = dict(head=result["head"], version=result["version"], work=str(work) if work else None,
+                brief=str(brief.absolute()), brief_hash=digest(encode(record["brief"])),
+                files=files, extra=extra, project=repo_path, project_base=record["project"])
+    staging = path.with_suffix("." + secrets.token_hex(6))
+    staging.write_bytes(vault.seal(repo.key, path.name, encode(base)))
+    staging.replace(path)
+
+
+def local_changes(base):
+    """Compare only the files attached to this task, never the whole project directory."""
+    if not base:
+        return []
+    changed = []
+    try:
+        brief = Path(base["brief"])
+        if brief.is_file() and digest(encode(read_brief(brief))) != base["brief_hash"]:
+            changed.append("brief.json")
+        paths = {}
+        if base["work"]:
+            root = Path(base["work"]) / "files"
+            if root.exists():
+                paths = inventory(root)
+        paths.update({name: Path(path) for name, path in base["extra"].items()})
+        expected = dict(base["files"])
+        if base["project"]:
+            paths.pop("changes.patch", None)
+            info, patch = project(Path(base["project"]))
+            previous = expected.pop("changes.patch")
+            if info != base["project_base"] or digest(patch) != previous:
+                changed.append("changes.patch")
+        for name in sorted(paths.keys() | expected.keys()):
+            if name not in paths or name not in expected or digest(stable(paths[name])) != expected[name]:
+                changed.append(name)
+    except (OSError, Problem, ValueError, subprocess.TimeoutExpired):
+        changed.append("本地文件无法核实")
+    return changed
+
+
+def compare(repo, record, head):
+    base = baseline(repo, record["task"])
+    if not base:
+        return {"relation": "unknown", "local_changes": []}
+    if base["head"] == head and base["version"] == record["version"]:
+        relation = "equal"
+    elif record["version"] > base["version"]:
+        relation = "remote_ahead"
+    elif record["version"] == base["version"] and record["status"] == "working":
+        relation = "claim_changed"
+    else:
+        relation = "diverged"
+    return dict(relation=relation, base_head=base["head"], base_version=base["version"],
+                local_changes=local_changes(base))
 
 
 def auto(repo, args):
@@ -124,13 +216,19 @@ def auto(repo, args):
     if args.task:
         names = [branch(args.task)]
     else:
+        missing = missing_tasks(repo)
+        if missing:
+            return {"action": "conflict", "missing_tasks": missing}
         names = [name for name in repo.refs if re.fullmatch(r"tasks/[0-9a-f]{16}", name)]
     records = {name: repo.read(name) for name in names}
     if not args.task:
-        linked = [name for name, r in records.items() if thread() and thread() in r["threads"]]
+        linked = [name for name, r in records.items() if thread() and
+                  (thread() in r["threads"] or base_path(r["task"]).is_file())]
         if args.local_progress and not linked:
             return {"action": "save_new" if thread() else "identify"}
         names = [name for name in (linked or names) if records[name]["status"] != "done"]
+        if not names and len(linked) == 1:
+            names = linked
         if not names:
             return {"action": "finished" if linked else "empty"}
     if len(names) > 1:
@@ -141,34 +239,52 @@ def auto(repo, args):
     record = records[name]
     head = repo.refs[name]
     info = summary(record, head)
+    info.update(compare(repo, record, head))
+    dirty = args.local_progress or info["local_changes"]
+    if info["relation"] == "diverged":
+        return dict(info, action="conflict")
     if record["status"] == "done":
-        return dict(info, action="finished")
+        return dict(info, action="conflict" if dirty else "finished")
     if record["status"] == "working":
         work = active(record, head)
-        if (work and thread() and record.get("claimed_thread") == thread()
-                and (Path(work) / "handoff.json").is_file()):
+        if work and thread() and record.get("claimed_thread") == thread() and info["relation"] in ("equal", "unknown"):
             return dict(info, action="save_work", work=work)
         return dict(info, action="busy")
     require(record["status"] == "ready", "未知的任务状态，请更新技能")
-    same_save = (thread() and record.get("saved_thread") == thread()
+    same_save = (info["relation"] == "equal" and thread() and record.get("saved_thread") == thread()
                  and record.get("saved_by") == machine())
-    if args.local_progress:
+    if dirty:
         return dict(info, action="update" if same_save else "conflict")
     return dict(info, action="already_saved" if same_save else "resume")
 
 
 def save(repo, args, config):
     if args.work:
+        require(not args.new_task, "接手的工作目录只能交回原任务")
         args.work = args.work.resolve()
+        require(not args.brief or args.brief.resolve() == args.work / "brief.json",
+                "交回时请更新当前工作目录的 brief.json，不能引用另一份交接记录")
         meta = json.loads((args.work / "handoff.json").read_bytes())
         task = meta["task"]
         name = branch(task)
         old = repo.read(name)
-        require(active(old, repo.refs[name]) == str(args.work),
-                "该工作副本已过期或未接手，请先查 status，保留本地修改")
-        brief_path = args.brief or args.work / "brief.json"
+        head = repo.refs[name]
+        base = baseline(repo, task)
+        require(active(old, head) == str(args.work)
+                and (not args.expect_head or args.expect_head == head)
+                and (not base or (base["head"] == head and base["version"] == old["version"])),
+                f"工作副本已过期或未接手。仓库为 v{old['version']}，请保留修改并重新运行 auto")
+        repo.check_current(name)
+        brief_path = args.work / "brief.json"
     else:
-        require(args.brief and not args.keep, "新任务需指定 --brief，首次保存后用 restore 接手")
+        require(args.brief and not args.keep and not args.expect_head,
+                "新任务需指定 --brief，已有任务请用 --work")
+        require(not (args.brief.parent / "handoff.json").exists(), "已有接续目录不能当作新任务上传")
+        if thread() and not args.new_task:
+            linked = any(thread() in repo.read(name)["threads"] or base_path(name[6:]).is_file()
+                         for name in repo.refs if re.fullmatch(r"tasks/[0-9a-f]{16}", name))
+            require(not linked and not missing_tasks(repo),
+                    "当前聊天已关联任务，请先运行 auto。确为独立新任务才可使用 --new-task")
         task = secrets.token_hex(8)
         name = branch(task)
         require(name not in repo.refs, "任务号重复")
@@ -195,6 +311,7 @@ def save(repo, args, config):
               "sessions": sessions, "owner": machine() if args.keep else None,
               "status": "working" if args.keep else ("done" if args.done else "ready")}
     result = summary(record, repo.publish(name, record))
+    remember(repo, result, record, args.work, brief_path, args)
     if args.keep:
         bind(args.work, result)
         write_json(args.work / "sources.json", {"project": project, "files": files})
@@ -211,6 +328,14 @@ def restore(repo, args, config):
     head = repo.refs[name]
     preview = args.preview or args.revision
     if not preview:
+        state = compare(repo, record, head)
+        require(state["relation"] != "diverged", "仓库版本回退或历史不一致，只能先预览核对")
+        if state["local_changes"] and not args.take_over:
+            require(args.expect_head == head and
+                    (state["relation"] == "equal" or args.reconcile),
+                    "本地有改动，请先保留副本并核对仓库，确认处理方式后再接手")
+        if args.reconcile:
+            require(args.expect_head == head, "合并前必须核对最新提交号")
         if args.take_over:
             require(args.take_over == head and record["status"] == "working", "占用状态或版本已变化")
         else:
@@ -242,6 +367,7 @@ def restore(repo, args, config):
     result.update(work=str(work), preview=bool(preview))
     write_json(work / "handoff.json", result)
     if not preview:
+        remember(repo, result, record, work, work / "brief.json")
         bind(work, result)
     return result
 
@@ -266,7 +392,8 @@ def execute(repo, args):
         name = branch(args.task)
         record = repo.read(name)
         head = repo.refs[name]
-        return dict(summary(record, head), work=active(record, head), claimed=record.get("claimed"),
+        return dict(summary(record, head), **compare(repo, record, head),
+                    work=active(record, head), claimed=record.get("claimed"),
                     next=record["brief"]["next"], file_names=list(record["files"]))
     items = [summary(repo.read(name), head) for name, head in repo.refs.items()
              if re.fullmatch(r"tasks/[0-9a-f]{16}", name)]
@@ -288,6 +415,8 @@ def parse(argv=None):
     commands.add_parser("status").add_argument("task")
     save_cmd = commands.add_parser("save")
     save_cmd.add_argument("--work", type=Path)
+    save_cmd.add_argument("--expect-head")
+    save_cmd.add_argument("--new-task", action="store_true")
     save_cmd.add_argument("--brief", type=Path)
     save_cmd.add_argument("--chat", action="store_true")
     save_cmd.add_argument("--add", action="append", default=[], metavar="NAME=PATH")
@@ -300,6 +429,7 @@ def parse(argv=None):
     resume.add_argument("task")
     resume.add_argument("--into", required=True, type=Path)
     resume.add_argument("--expect-head")
+    resume.add_argument("--reconcile", action="store_true")
     mode = resume.add_mutually_exclusive_group()
     mode.add_argument("--take-over", metavar="HEAD")
     mode.add_argument("--preview", action="store_true")

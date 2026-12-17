@@ -227,8 +227,8 @@ class SyncTests(unittest.TestCase):
         self.pair()
         job = self.run_cmd("A", "save", "--brief", self.brief)
         self.assertEqual(self.run_cmd("B", "auto", "--local-progress")["action"], "save_new")
-        other = self.run_cmd("A", "save", "--brief", self.brief)
-        self.run_cmd("A", "save", "--brief", self.brief, "--done")
+        other = self.run_cmd("A", "save", "--brief", self.brief, "--new-task")
+        self.run_cmd("A", "save", "--brief", self.brief, "--done", "--new-task")
         options = self.run_cmd("B")
         self.assertEqual(options["action"], "choose")
         self.assertEqual({x["head"] for x in options["tasks"]}, {job["head"], other["head"]})
@@ -240,7 +240,7 @@ class SyncTests(unittest.TestCase):
     def test_race(self):
         self.pair()
         job = self.run_cmd("A", "save", "--brief", self.brief)["task"]
-        other = self.run_cmd("A", "save", "--brief", self.brief)["task"]
+        other = self.run_cmd("A", "save", "--brief", self.brief, "--new-task")["task"]
         a = vault.Repository(self.origin)
         b = vault.Repository(self.origin)
         self.addCleanup(a.close)
@@ -270,6 +270,115 @@ class SyncTests(unittest.TestCase):
         args = sync.parse(["save", "--add", "changes.patch=file", "--project", str(project)])
         with self.assertRaisesRegex(Problem, "占用"):
             contents.collect(args, {}, "a"*16, os.urandom(32), MockDrive())
+        self.pair()
+        self.run_cmd("A", "save", "--brief", self.brief, "--project", project)
+        self.assertEqual(self.run_cmd("A")["action"], "already_saved")
+        git("switch", "-q", "-c", "codex/another")
+        self.assertIn("changes.patch", self.run_cmd("A")["local_changes"])
+
+    def test_remote_ahead_and_local_edits(self):
+        self.pair()
+        original = self.root / "orders.csv"
+        original.write_bytes(b"v1")
+        first = self.run_cmd("A", "save", "--brief", self.brief, "--add", f"orders.csv={original}")
+        task = first["task"]
+        b = self.run_cmd("B", "restore", task, "--into", self.root)
+        self.assertEqual(self.run_cmd("A")["relation"], "claim_changed")
+        (Path(b["work"]) / "files/orders.csv").write_bytes(b"B-v2")
+        newer = self.run_cmd("B", "save", "--work", b["work"])
+        plan = self.run_cmd("A")
+        self.assertEqual((plan["action"], plan["relation"]), ("resume", "remote_ahead"))
+        self.assertEqual((plan["base_version"], plan["version"]), (1, 2))
+        original.write_bytes(b"A-unpublished")
+        conflict = self.run_cmd("A")
+        self.assertEqual(conflict["action"], "conflict")
+        self.assertIn("orders.csv", conflict["local_changes"])
+        with self.assertRaisesRegex(Problem, "本地有改动"):
+            self.run_cmd("A", "restore", task, "--into", self.root, "--expect-head", newer["head"])
+        with self.assertRaisesRegex(Problem, "已关联"):
+            self.run_cmd("A", "save", "--brief", self.brief)
+        view = self.run_cmd("A", "restore", task, "--preview", "--into", self.root)
+        self.assertEqual((Path(view["work"]) / "files/orders.csv").read_bytes(), b"B-v2")
+        status = self.run_cmd("A", "status", task)
+        self.assertEqual((status["base_head"], status["head"]), (first["head"], newer["head"]))
+        self.assertEqual(self.run_cmd("A")["action"], "conflict")
+        a = self.run_cmd("A", "restore", task, "--into", self.root,
+                         "--expect-head", newer["head"], "--reconcile")
+        self.assertEqual(original.read_bytes(), b"A-unpublished")
+        self.assertEqual((Path(a["work"]) / "files/orders.csv").read_bytes(), b"B-v2")
+
+    def test_stale_checkpoint_rejected_before_drive(self):
+        self.pair()
+        job = self.run_cmd("A", "save", "--brief", self.brief)
+        task = job["task"]
+        claim = self.run_cmd("A", "restore", task, "--into", self.root)
+        work = Path(claim["work"])
+        (work / "files/note.txt").write_bytes(b"new")
+        kept = self.run_cmd("A", "save", "--work", work, "--keep", "--expect-head", claim["head"])
+        original_receipt = (work / "handoff.json").read_bytes()
+        with patch.object(sync, "Drive", side_effect=AssertionError("unexpected file transfer")):
+            with self.assertRaisesRegex(Problem, "另一份交接记录"):
+                self.run_cmd("A", "save", "--work", work, "--brief", self.brief)
+            with self.assertRaisesRegex(Problem, "过期"):
+                self.run_cmd("A", "save", "--work", work, "--expect-head", claim["head"])
+            sync.write_json(work / "handoff.json", claim)
+            with self.assertRaisesRegex(Problem, "过期"):
+                self.run_cmd("A", "save", "--work", work, "--done")
+            (work / "handoff.json").write_bytes(original_receipt)
+            with patch.object(sync, "thread", return_value="other-chat"):
+                with self.assertRaisesRegex(Problem, "过期"):
+                    self.run_cmd("A", "save", "--work", work)
+        self.assertEqual(self.run_cmd("B", "status", task)["head"], kept["head"])
+
+    def test_equal_version_with_different_commit_is_not_current(self):
+        self.pair()
+        first = self.run_cmd("A", "save", "--brief", self.brief)
+        task = first["task"]
+        r = vault.Repository(self.origin)
+        self.addCleanup(r.close)
+        r.key = vault.local("master")
+        name = sync.branch(task)
+        # Same author, thread, version and clock, but a different Git commit.
+        r.publish(name, r.read(name))
+        plan = self.run_cmd("A", "auto", "--local-progress")
+        self.assertEqual((plan["relation"], plan["action"]), ("diverged", "conflict"))
+        with self.assertRaisesRegex(Problem, "历史不一致"):
+            self.run_cmd("A", "restore", task, "--into", self.root)
+
+    def test_remote_changes_during_upload(self):
+        self.pair()
+        task = self.run_cmd("A", "save", "--brief", self.brief)["task"]
+        a = self.run_cmd("A", "restore", task, "--into", self.root)
+        work = Path(a["work"])
+        (work / "files/local").write_bytes(b"do not lose")
+        upload = MockDrive.upload
+        def concurrent_upload(drive, blob):
+            self.run_cmd("B", "restore", task, "--into", self.root, "--take-over", a["head"])
+            return upload(drive, blob)
+        with patch.object(MockDrive, "upload", concurrent_upload):
+            with self.assertRaisesRegex(Problem, "发布被拒绝"):
+                self.run_cmd("A", "save", "--work", work, "--done")
+        self.assertEqual((work / "files/local").read_bytes(), b"do not lose")
+        plan = self.run_cmd("B")
+        self.assertEqual((plan["version"], plan["action"]), (1, "save_work"))
+        self.run_cmd("B", "save", "--work", plan["work"], "--done")
+        self.assertEqual(self.run_cmd("A")["action"], "conflict")
+        self.assertEqual(self.run_cmd("A", "status", task)["status"], "done")
+
+    def test_deleted_task_is_not_recreated(self):
+        self.pair()
+        task = self.run_cmd("A", "save", "--brief", self.brief)["task"]
+        a = self.run_cmd("A", "restore", task, "--into", self.root)
+        stale = vault.Repository(self.origin)
+        self.addCleanup(stale.close)
+        name = sync.branch(task)
+        # Simulate deletion in the isolated temporary repo only.
+        subprocess.check_call(["git", "-C", self.origin, "update-ref", "-d", vault.PREFIX + name])
+        with self.assertRaisesRegex(Problem, "仓库状态已变化"):
+            self.run_cmd("A", "save", "--work", a["work"], repo=stale)
+        with self.assertRaisesRegex(Problem, "发布被拒绝"):
+            stale.publish(name, stale.read(name))
+        self.assertEqual(self.run_cmd("A", "auto", "--local-progress")["missing_tasks"], [task])
 
     def test_safety(self):
         credentials = self.root / ".ssh" / "unusual"
