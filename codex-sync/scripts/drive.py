@@ -53,9 +53,9 @@ class Drive:
         require(len(selected) == 1, "请在钉钉 CLI 中选定唯一的当前组织账号")
         self.profile = selected[0]["profile"]
         self.account = digest(self.profile.encode())
-        if config:
-            require(self.account == config["account"], "钉钉账号与首台电脑不一致，已停止")
-            self.folder = config["folder"]
+        # An old account's personal folder is not a destination for the new account.
+        # Downloads use explicit nodes and the active account's real permissions.
+        self.folder = config.get('folder') if config and config.get('account') == self.account else None
 
     def call(self, *args, cwd=None):
         cmd = [self.exe, *args, "--format", "json"]
@@ -120,6 +120,8 @@ class Drive:
             return file.read_bytes()
 
     def upload(self, data):
+        if not self.folder:
+            self.configure()
         with transfer_dir() as folder:
             file = Path(folder) / (secrets.token_hex(16) + ".bin")
             file.write_bytes(data)

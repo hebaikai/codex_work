@@ -2,7 +2,7 @@
 
 代码仓库为 git@github.com:hebaikai/codex_work.git，数据仓库为 git@github.com:hebaikai/Mr.-Xie.git。安装检查代码仓库 main，setup/save/restore 仅访问数据仓库。首次数据仓库可以没有任何任务分支。调用名 codex-sync 与 codex-sync-test 共用 ~/.codex-handoff/repos/对应仓库目录，不使用旧测试密钥目录。
 
-需要 Python 3.10+、cryptography 41+、Git SSH 和已登录的 dws。脚本从 PATH、DWS_BIN 或 Windows 上 WorkBuddy 的 CLI 安装位置查找 dws。应使用同一钉钉组织账号，当前账号不唯一时先在 CLI 里明确选择。下文均以 `python -B <技能目录>/scripts/sync.py` 开头，路径有空格要加引号。
+需要 Python 3.10+、cryptography 41+、Git SSH 和已登录的 dws。脚本从 PATH、DWS_BIN 或 Windows 上 WorkBuddy 的 CLI 安装位置查找 dws。使用本机 CLI 当前登录的钉钉账号，不要求与原电脑同一用户或组织。当前账号不唯一时先在 CLI 里明确选择。下文均以 `python -B <技能目录>/scripts/sync.py` 开头，路径有空格要加引号。
 
 ## 安装检查和复查
 
@@ -12,7 +12,7 @@
 `install.py` 会运行已安装版本的 `doctor`，也可单独运行此命令。它无需设备配对，返回 `ssh` 和 `dws` 两项的 `ok` 和 `message`。任何一项失败都返回非零退出码，仍须查看两项结果。
 
 - SSH 读取默认仓库的 main 分支。若提示 Git 改写地址，核对本机 Git 的 `url.insteadOf` 配置。若认证失败，检查本机 SSH 密钥和 GitHub 仓库授权。不要跳过主机身份验证。
-- dws 选定唯一的当前组织账号后，实际读取个人钉盘根目录的第一页。空目录也可以通过。找不到 CLI 时检查 PATH 或 DWS_BIN，无法读取时核对登录和组织。检查不输出文件名或登录凭据。实际读取或上传文件时仍会核对钉钉账号是否与仓库配置一致。
+- dws 选定唯一的当前组织账号后，实际读取个人钉盘根目录的第一页。空目录也可以通过。找不到 CLI 时检查 PATH 或 DWS_BIN，无法读取时核对登录和组织。检查不输出文件名或登录凭据。不比对原电脑账号。读取资料按当前账号的实际权限执行；换账号上传时自动定位当前账号的个人文件夹，不使用原账号个人目录。
 
 ## 通过仓库权限接续
 

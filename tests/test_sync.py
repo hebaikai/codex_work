@@ -18,6 +18,31 @@ from vault import Problem
 
 
 class DoctorTests(unittest.TestCase):
+    def test_different_account_is_allowed_and_old_folder_is_not_reused(self):
+        profiles = {'profiles': [{'isOrgCurrent': True, 'profile': 'new-org:new-user'}]}
+        with patch.object(drive, 'executable', return_value='dws'), \
+             patch.object(drive.Drive, 'call', return_value=profiles):
+            current = drive.Drive({'account': 'old-account', 'folder': 'old-personal-folder'})
+        self.assertEqual(current.profile, 'new-org:new-user')
+        self.assertIsNone(current.folder)
+        def configure():
+            current.folder = 'new-personal-folder'
+        with patch.object(current, 'configure', side_effect=configure) as setup:
+            # Stop immediately after choosing the new account's upload destination.
+            with patch.object(drive, 'transfer_dir', side_effect=RuntimeError('stop before upload')):
+                with self.assertRaisesRegex(RuntimeError, 'stop before upload'):
+                    current.upload(b'fixture')
+        setup.assert_called_once()
+        self.assertEqual(current.folder, 'new-personal-folder')
+
+    def test_same_account_keeps_existing_folder(self):
+        profile = 'same-org:same-user'
+        with patch.object(drive, 'executable', return_value='dws'), \
+             patch.object(drive.Drive, 'call', return_value={'profiles': [
+                 {'isOrgCurrent': True, 'profile': profile}]}):
+            current = drive.Drive({'account': vault.digest(profile.encode()), 'folder': 'existing-folder'})
+        self.assertEqual(current.folder, 'existing-folder')
+
     def setUp(self):
         self.calls = []
         self.responses = [
